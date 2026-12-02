@@ -8,7 +8,7 @@ try {
   $process = Start-Process -FilePath $executable -WindowStyle Hidden -PassThru
   if (-not $process.WaitForExit(20000)) { $process.Kill(); throw 'Desktop smoke test timed out after 20 seconds' }
   if (-not (Test-Path -LiteralPath $resultPath)) { throw "Desktop exited without a smoke result (exit $($process.ExitCode))" }
-  $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+  $result = Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8 | ConvertFrom-Json
   if (-not $result.loaded) { throw "Desktop failed to load: $($result.error)" }
   if (-not $result.renderReady) { throw "Desktop loaded HTML but the offline React experience did not become ready: $($result.rendered | ConvertTo-Json -Compress)" }
   if ($result.url -notlike 'file://*index.html*') { throw "Unexpected desktop URL: $($result.url)" }

@@ -24,15 +24,15 @@ function createWindow() {
           const text = document.body?.innerText ?? ''
           return {
             heading: document.querySelector('h1')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
-            hasOpportunityScore: text.includes('市场机会指数'),
-            hasOfflineState: text.includes('未配置，保持离线模式'),
-            hasEvidenceSection: text.includes('结论不是黑箱，每一步都有依据'),
+            hasDecisionRail: text.includes('本次决策') && text.includes('引用绑定覆盖率'),
+            hasWorkflowNav: text.includes('数据准备') && text.includes('证据与风险') && text.includes('决策报告'),
+            hasLocalPrivacyStamp: text.includes('LOCAL FIRST'),
           }
         })()`)
-        if (rendered.heading && rendered.hasOpportunityScore && rendered.hasOfflineState && rendered.hasEvidenceSection) break
+        if (rendered.heading && rendered.hasDecisionRail && rendered.hasWorkflowNav && rendered.hasLocalPrivacyStamp) break
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
-      const renderReady = Boolean(rendered?.heading && rendered.hasOpportunityScore && rendered.hasOfflineState && rendered.hasEvidenceSection)
+      const renderReady = Boolean(rendered?.heading && rendered.hasDecisionRail && rendered.hasWorkflowNav && rendered.hasLocalPrivacyStamp)
       await writeFile(smokePath, `${JSON.stringify({ loaded: true, renderReady, title: window.getTitle(), url: window.webContents.getURL(), rendered })}\n`, { encoding: 'utf8', flag: 'wx' })
       app.quit()
     }).catch(async (error) => {
