@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import { parseCsvRecords, CsvValidationError } from './csv'
 import { safeSourceUrl } from './export-safety'
-import type { DatasetBundle, ProductRow, ReviewRow } from './types'
+import { complianceLimitation, policyImportSchema, resolveBuiltinPolicies } from './compliance-registry'
+import type { CategoryProfileId } from './evidence-contract.mjs'
+import type { DatasetBundle, PolicyRow, ProductRow, ReviewRow } from './types'
 
 export const importLimits = { products: 100, reviews: 10_000, bytes: 20 * 1024 * 1024 }
 export const productFields = ['productId', 'title', 'brand', 'market', 'currency', 'price', 'rating', 'reviewCount', 'capturedAt', 'sourceUrl'] as const
@@ -9,6 +11,12 @@ export const reviewFields = ['reviewId', 'productId', 'market', 'locale', 'ratin
 export type FieldMapping = Record<string, string>
 export interface ImportTable { headers: string[]; rows: Array<{ cells: string[]; startLine: number }> }
 export interface ImportPreview { dataset: DatasetBundle; deduplicatedCount: number; warnings: string[] }
+export interface PreviewDatasetOptions {
+  /** 关闭内置官方政策自动挂载（缺省开启）。 */
+  autoMountPolicies?: boolean
+  /** 供 UI/报告记录的产业带类目（不改变政策挂载逻辑）。 */
+  categoryProfileId?: CategoryProfileId
+}
 const date = z.string().date()
 const source = z.string().max(2048).refine((value) => safeSourceUrl(value)?.startsWith('https:') === true, '来源链接必须为不含凭证的 HTTPS 地址').nullable()
 export const productImportSchema = z.object({
@@ -71,7 +79,7 @@ function parseRow<T>(schema: z.ZodType<T>, candidate: unknown, line: number): T 
   return result.data
 }
 
-export function previewDataset(products: ImportTable, reviews: ImportTable, productMapping: FieldMapping, reviewMapping: FieldMapping): ImportPreview {
+export function previewDataset(products: ImportTable, reviews: ImportTable, productMapping: FieldMapping, reviewMapping: FieldMapping, options: PreviewDatasetOptions = {}): ImportPreview {
   const requireMappings = (table: ImportTable, mapping: FieldMapping, required: string[]) => {
     for (const field of required) if (!table.headers.includes(mapping[field])) throw new Error(`请映射必填字段：${field}`)
     const columns = Object.values(mapping).filter(Boolean)
@@ -113,9 +121,29 @@ export function previewDataset(products: ImportTable, reviews: ImportTable, prod
     personalText ||= /[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b1[3-9]\d{9}\b/i.test(`${review.title} ${review.body}`)
     insert(reviewRows, review.reviewId, review, record.startLine)
   }
+  const mounted = options.autoMountPolicies === false ? [] : mountBuiltinPolicies([...productRows.values()])
+  const policies = mounted.map((policy) => policyImportSchema.parse(policy) as PolicyRow)
   return {
-    dataset: { products: [...productRows.values()], reviews: [...reviewRows.values()], policies: [], provenance: { products: 'user-provided', reviews: 'user-provided', policies: 'unknown' } },
+    dataset: {
+      products: [...productRows.values()],
+      reviews: [...reviewRows.values()],
+      policies,
+      provenance: { products: 'user-provided', reviews: 'user-provided', policies: policies.length ? 'official' : 'unknown' },
+    },
     deduplicatedCount,
-    warnings: ['购买验证状态仅为输入声明；空白汇总与链接保存为未知。未导入政策，不代表已完成合规检查。', ...(personalText ? ['正文疑似含个人信息，请人工检查。系统没有自动脱敏。'] : [])],
+    warnings: [
+      '购买验证状态仅为输入声明；空白汇总与链接保存为未知。',
+      ...(policies.length
+        ? [`已按商品覆盖市场自动挂载 ${policies.length} 条内置官方政策参考；${complianceLimitation}`]
+        : ['未导入政策，不代表已完成合规检查。']),
+      ...(personalText ? ['正文疑似含个人信息，请人工检查。系统没有自动脱敏。'] : []),
+    ],
   }
+}
+
+/** 按商品覆盖市场挂载内置官方政策；同一 policyId 只保留一条。 */
+function mountBuiltinPolicies(rows: ProductRow[]): PolicyRow[] {
+  const markets = [...new Set(rows.map((row) => row.market))]
+  const mounted = resolveBuiltinPolicies(markets)
+  return [...new Map(mounted.map((policy) => [policy.policyId, policy])).values()]
 }

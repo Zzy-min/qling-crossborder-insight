@@ -39,10 +39,14 @@ describe('complete workspace image backup and restoration', () => {
     old.version(7).stores({ workspaces: 'id,updatedAt', settings: 'key', analysisRuns: 'id,workspaceId,[workspaceId+createdAt]', conceptImages: 'id,workspaceId,runId,[workspaceId+createdAt]' })
     await old.table('workspaces').add(snapshot); await old.table('analysisRuns').add(run); old.close()
     const db = new WorkspaceDatabase(name); databases.push(db)
-    expect(await db.workspaces.get(snapshot.id)).toEqual(snapshot)
+    // 既有 v7 工作区经 v8→v9 迁移被无损升级到 version 3（政策为空、来源保持 unknown），
+    // 分析与其它记录不变。
+    const migrated = await db.workspaces.get(snapshot.id)
+    expect(migrated).toEqual({ ...snapshot, version: 3 })
+    expect(migrated?.dataset.policies).toEqual([])
     expect(await db.analysisRuns.get(run.id)).toEqual(run)
     expect(await db.complianceReviews.count()).toBe(0)
-    expect(db.verno).toBe(8)
+    expect(db.verno).toBe(9)
   })
   it('preserves compliant v7 backup, rebinds all revisions and rolls back failed writes', async () => {
     const { snapshot, run, file } = await fixture(); const db = database()

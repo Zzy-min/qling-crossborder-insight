@@ -3,6 +3,16 @@ import { test, expect } from '@playwright/test'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
+/**
+ * 这条用例单跑就要 26–29.7 秒，而 Playwright 默认超时是 30 秒。
+ *
+ * 全量跑时机器负载更高，它必然越过 30 秒线——
+ * 表现为 `locator.fill` 超时，看起来像是在等一个选不中的元素，
+ * 实际是整条用例根本没跑完。指向完全错误的地方。
+ *
+ * 与其靠运气，不如把余量写出来。
+ */
+test.setTimeout(90_000)
 test('saved historical comparisons verify scope, keep costs conditional and export safe offline evidence', async ({ page, context }) => {
   const outDir = resolve(`artifacts/product-improvement/analysis-comparison-${Date.now()}`)
   await mkdir(outDir, { recursive: true })

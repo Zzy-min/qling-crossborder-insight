@@ -254,6 +254,7 @@ test('late AI response cannot overwrite a newly selected market', async ({ page 
   await page.getByRole('button', { name: '欧盟', exact: true }).click()
   await page.getByRole('button', { name: /市场机会/ }).click()
   await openAdvanced(page, '高级成本模型')
+  // eslint-disable-next-line no-restricted-properties -- 模拟的过期响应 300ms 后才返回；先静置 500ms 再断言它没有覆盖新选中的市场，避免断言跑在响应到达前而假通过。
   await page.waitForTimeout(500)
   await expect(page.getByText('过期美国结果')).toHaveCount(0)
   await expect(page.getByText('过期美国政策')).toHaveCount(0)

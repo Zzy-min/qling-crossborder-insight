@@ -2,14 +2,14 @@ import 'fake-indexeddb/auto'
 import Dexie from 'dexie'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WorkspaceDatabase, readWorkspaceBackup, workspaceBackup } from './workspace'
-import type { WorkspaceSnapshot } from './workspace'
+import type { WorkspaceSnapshotV3 as WorkspaceSnapshot } from './workspace'
 import { initialCostSet } from './cost-scenario'
 import { productScenarioKey } from './product-pricing'
 
 const databases: WorkspaceDatabase[] = []
 const create = () => { const database = new WorkspaceDatabase(crypto.randomUUID()); databases.push(database); return database }
 function snapshot(id = 'workspace-1'): WorkspaceSnapshot {
-  return { version: 2, pricingProductId: 'SKU', productScenarios: {}, id, name: 'Seller data', updatedAt: new Date().toISOString(),
+  return { version: 3, pricingProductId: 'SKU', productScenarios: {}, id, name: 'Seller data', updatedAt: new Date().toISOString(),
     dataset: { products: [{ productId: 'SKU', title: 'Charger', brand: '', market: 'US', currency: 'USD', price: 30, rating: null, reviewCount: null, capturedAt: '2026-10-01', sourceUrl: null }],
       reviews: [{ reviewId: 'R1', productId: 'SKU', locale: 'en-US', rating: 2, title: '', body: 'gets hot', reviewedAt: '2026-10-02', verifiedPurchase: null, sourceUrl: null }],
       policies: [], provenance: { products: 'user-provided', reviews: 'user-provided', policies: 'unknown' } },
@@ -78,7 +78,29 @@ describe('transactional local workspace', () => {
     const original = snapshot()
     expect(readWorkspaceBackup(workspaceBackup(original))).toEqual(original)
     expect(() => workspaceBackup({ ...snapshot(), apiKey: 'must-not-serialize' } as WorkspaceSnapshot)).toThrow()
+    // version 99 仍被拒绝；v2 备份则经无损升级被接受（见下方 v2 升级用例）。
     expect(() => readWorkspaceBackup(JSON.stringify({ ...snapshot(), version: 99 }))).toThrow()
+  })
+  it('upgrades a v2 backup to v3 without losing any existing field', () => {
+    const { version: _v, ...rest } = snapshot()
+    const v2 = { ...rest, version: 2 }
+    const upgraded = readWorkspaceBackup(JSON.stringify(v2))
+    expect(upgraded.version).toBe(3)
+    expect(upgraded.dataset.policies).toEqual([])
+    expect(upgraded.dataset.provenance?.policies).toBe('unknown')
+    expect(upgraded.id).toBe(v2.id)
+    expect(upgraded.dataset.products).toEqual(v2.dataset.products)
+    expect(upgraded.dataset.reviews).toEqual(v2.dataset.reviews)
+  })
+  it('keeps policies after a backup round-trip and rejects unsafe policy sources', () => {
+    const policy = { policyId: 'eu-union-handling-fee', market: 'EU' as const, authority: 'EC', topic: 'handling-fee',
+      effectiveAt: '2026-11-01', summary: '每品项 €2', sourceUrl: 'https://eur-lex.europa.eu/eli/reg_del/2026/2152/oj/eng' }
+    const withPolicy = { ...snapshot(), dataset: { ...snapshot().dataset, policies: [policy],
+      provenance: { products: 'user-provided' as const, reviews: 'user-provided' as const, policies: 'official' as const } } }
+    expect(readWorkspaceBackup(workspaceBackup(withPolicy)).dataset.policies).toEqual([policy])
+    // 非 HTTPS 来源与重复 ID 都必须被拒绝，且不影响其他校验。
+    expect(() => workspaceBackup({ ...withPolicy, dataset: { ...withPolicy.dataset, policies: [{ ...policy, sourceUrl: 'http://x.test/a' }] } })).toThrow()
+    expect(() => workspaceBackup({ ...withPolicy, dataset: { ...withPolicy.dataset, policies: [policy, policy] } })).toThrow('重复')
   })
   it('rejects invalid and orphan backups before any writes', async () => {
     const database = create()
@@ -91,7 +113,8 @@ describe('transactional local workspace', () => {
     const { pricingProductId: _product, productScenarios: _scenarios, ...original } = snapshot()
     const old = { ...original, version: 1, pricing: { ...original.pricing, landedCost: 18 } }
     const migrated = readWorkspaceBackup(JSON.stringify(old))
-    expect(migrated.version).toBe(2)
+    expect(migrated.version).toBe(3)
+    expect(migrated.dataset.policies).toEqual([])
     expect(migrated.pricing.landedCost).toBeNull()
     expect(migrated.productScenarios).toEqual({})
     expect(migrated.legacyDraft?.pricing.landedCost).toBe(18)
@@ -106,7 +129,7 @@ describe('transactional local workspace', () => {
     legacy.close()
     const next = new WorkspaceDatabase(name)
     databases.push(next)
-    expect((await next.restore())?.version).toBe(2)
+    expect((await next.restore())?.version).toBe(3)
     expect((await next.restore())?.legacyDraft?.pricing).toEqual(data.pricing)
   })
   it('keeps old database and all records if any migration record is invalid', async () => {

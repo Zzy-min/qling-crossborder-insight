@@ -25,7 +25,7 @@ test('v2 validates quotes, exposes its protocol and uses constrained prompt', as
   const response = await request(result())
   assert.equal(response.status, 200)
   assert.equal(response.payload.protocolVersion, 2)
-  assert.equal(response.prompt, 'qling-proxy-analysis/4')
+  assert.equal(response.prompt, 'qling-proxy-analysis/5')
   assert.equal(response.upstreamBody.messages[0].content, ANCHORED_SYSTEM_PROMPT)
   assert.deepEqual(JSON.parse(response.upstreamBody.messages[1].content), dataset)
 })

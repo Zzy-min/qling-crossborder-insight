@@ -1,0 +1,4 @@
+reviewId,productId,locale,rating,title,body,reviewedAt,verifiedPurchase,sourceUrl
+swarm-r1,gan-65w-a,en-US,2,Runs warm,Charger gets warm under sustained laptop load.,2026-07-20,true,https://example.com/reviews/swarm-r1
+swarm-r2,gan-65w-a,en-US,2,Port reset,Connecting a second device causes a brief reset.,2026-07-18,true,https://example.com/reviews/swarm-r2
+swarm-r3,gan-65w-a,en-US,5,Compact,Small enough for travel and charges quickly.,2026-07-10,true,https://example.com/reviews/swarm-r3

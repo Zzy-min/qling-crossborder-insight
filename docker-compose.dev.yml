@@ -1,0 +1,54 @@
+# docker-compose.dev.yml — 本地开发依赖（V2.0-A，Prompt 5 第 4 条）
+#
+# 只起基础设施，不起应用：应用在宿主机上跑（node --env-file-if-exists=.env server/index.mjs），
+# 这样改代码不用重建镜像。
+#
+#   docker compose -f docker-compose.dev.yml up -d
+#   npm run test:pg
+#   docker compose -f docker-compose.dev.yml down -v
+#
+# 端口刻意用非默认值：本机若已装了 PostgreSQL/Redis，默认端口会让 compose 起不来，
+# 或者更糟——连到了本机那个实例上，把开发数据写进真实库。
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: qling-postgres
+    environment:
+      POSTGRES_USER: qling
+      POSTGRES_PASSWORD: qling_dev_only
+      POSTGRES_DB: qling
+      # 初始化脚本目录：compose 首次启动时自动执行，按文件名排序
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C'
+    ports:
+      - '55432:5432'
+    volumes:
+      - ./server/cloud/db/migrations:/docker-entrypoint-initdb.d:ro
+      - qling_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready 在首次初始化期间也会返回成功（临时实例），
+      # 所以还要加一次真实查询，否则健康检查通过得太早。
+      test: ['CMD-SHELL', 'pg_isready -U qling -d qling && psql -U qling -d qling -c ''SELECT 1'' > /dev/null']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    command:
+      - postgres
+      # 让审计表的 REVOKE 生效得更彻底：非超级用户连 BYPASSRLS 都拿不到。
+      - -c
+      - log_statement=all
+
+  redis:
+    image: redis:7-alpine
+    container_name: qling-redis
+    ports:
+      - '56379:6379'
+    command: ['redis-server', '--appendonly', 'yes', '--save', '']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  qling_pgdata:

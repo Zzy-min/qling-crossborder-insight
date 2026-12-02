@@ -18,6 +18,8 @@ import type {
 } from './types'
 import { median } from './market'
 import { negativeReviewIds, sampleStatistics } from './sample-statistics'
+import { CATEGORY_ASPECT_REGISTRY, DEFAULT_CATEGORY_PROFILE_ID, isCategoryProfileId } from './evidence-contract.mjs'
+import type { CategoryProfileId } from './evidence-contract.mjs'
 
 const categoryNegativeThemes = [
   // 3C 快充
@@ -126,8 +128,33 @@ function reviewEvidence(review: DatasetBundle['reviews'][number], keywords: stri
   }
 }
 
-export function extractThemes(dataset: DatasetBundle): ReviewTheme[] {
-  return categoryNegativeThemes.flatMap((definition) => {
+export interface ExtractThemesOptions {
+  /** 缺省 'legacy-hardware-3c'：与改造前行为 100% 一致。 */
+  categoryProfileId?: CategoryProfileId
+}
+
+/**
+ * 按 categoryProfileId 构造离线确定性规则集。
+ *
+ * - 默认 profile 完全复用 categoryNegativeThemes，保证默认行为零漂移。
+ * - 其他产业带 profile 从 CATEGORY_ASPECT_REGISTRY 读取关键词；不带视觉概念预设，
+ *   因此 generateVisualConcepts 会退回到中性的「设计假设」文案，不会编造方案。
+ * - 每个 profile 都只追加一个兜底方面 'other'，其关键词为本 profile 已覆盖关键词之外的高频负向信号。
+ *   兜底方面不伪造引文：没有命中关键词的评论仍不会被强行归类。
+ */
+function ruleDefinitionsFor(categoryProfileId: CategoryProfileId): Array<{ id: string; label: string; keywords: string[] }> {
+  if (categoryProfileId === DEFAULT_CATEGORY_PROFILE_ID) {
+    return categoryNegativeThemes.map((definition) => ({ id: definition.id, label: definition.label, keywords: definition.keywords }))
+  }
+  return CATEGORY_ASPECT_REGISTRY[categoryProfileId]
+    .filter((aspect) => aspect.id !== 'other' && aspect.keywords.length > 0)
+    .map((aspect) => ({ id: aspect.id, label: aspect.labelZh, keywords: [...aspect.keywords] }))
+}
+
+export function extractThemes(dataset: DatasetBundle, options: ExtractThemesOptions = {}): ReviewTheme[] {
+  const profileId = options.categoryProfileId ?? DEFAULT_CATEGORY_PROFILE_ID
+  if (!isCategoryProfileId(profileId)) throw new Error(`unknown_category_profile: ${String(profileId)}`)
+  return ruleDefinitionsFor(profileId).flatMap((definition) => {
     const matching = dataset.reviews.filter((review) => {
       return review.rating <= 3 && ruleAnchor(review, definition.keywords) !== null
     })

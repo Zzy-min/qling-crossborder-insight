@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { workspaceArchiveBackup, readWorkspaceArchive, type WorkspaceSnapshot } from './workspace'
+import { workspaceArchiveBackup, readWorkspaceArchive, type WorkspaceSnapshotV2, type WorkspaceSnapshotV3 } from './workspace'
 import type { AnalysisRun } from './analysis-run'
 import type { HumanReview } from './human-review'
 import { validateComplianceCollection, type ComplianceReview } from './compliance-review'
@@ -19,7 +19,7 @@ export async function validateWorkspaceImages(files: ConceptImageFile[], runs: A
   return checked
 }
 
-export async function workspaceArchiveBackupWithImages(snapshot: WorkspaceSnapshot, runs: AnalysisRun[], reviews: HumanReview[] = [], tasks: ValidationTask[] = [], attachments: TaskAttachment[] = [], images: ConceptImageFile[] = [], compliance: ComplianceReview[] = []): Promise<string> {
+export async function workspaceArchiveBackupWithImages(snapshot: WorkspaceSnapshotV2 | WorkspaceSnapshotV3, runs: AnalysisRun[], reviews: HumanReview[] = [], tasks: ValidationTask[] = [], attachments: TaskAttachment[] = [], images: ConceptImageFile[] = [], compliance: ComplianceReview[] = []): Promise<string> {
   const base = workspaceArchiveBackup(snapshot, runs, reviews, tasks, attachments)
   const complianceReviews = validateComplianceCollection(compliance, runs)
   if (!images.length && !complianceReviews.length) return base

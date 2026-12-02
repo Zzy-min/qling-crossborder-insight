@@ -21,6 +21,28 @@ async function importData(page: Page) {
   await expect(page.getByText('已保存到本机；不会上传或包含 API 密钥')).toBeVisible()
 }
 
+/**
+ * 恢复被用例篡改的 IndexedDB 原型。
+ *
+ * 两条「失败态」用例会把 `IDBObjectStore.prototype.add` 换成会抛
+ * QuotaExceededError 的版本，再靠页面里的 `restore*Add` 手动恢复。
+ * 问题在于：恢复语句写在用例末尾，**断言一失败就永远执行不到**。
+ *
+ * 那时原型仍是坏的，同一个 page 里的后续重试行为就变得不可解释——
+ * 测试挂在一条和根因无关的断言上，排查方向全错。
+ *
+ * 放进 `afterEach`：不管用例怎么结束都会跑，且幂等。
+ */
+test.afterEach(async ({ page }) => {
+  if (page.isClosed()) return
+  await page.evaluate(() => {
+    for (const key of ['restoreReviewAdd', 'restoreHistoryAdd']) {
+      const restore = Reflect.get(window, key)
+      if (typeof restore === 'function') Reflect.apply(restore, window, [])
+    }
+  }).catch(() => {})
+})
+
 test.beforeEach(async ({ page }) => {
   await page.route('**/health', (route) => route.fulfill({ json: { providerConfigured: false } }))
   await page.goto('/')
@@ -67,7 +89,10 @@ test('real seller import, nullable costs, refresh restore and backup/report expo
   const exported = JSON.parse(await readFile((await (await reportEvent).path())!, 'utf8'))
   expect(exported.category).toBe('用户商品集合')
   expect(exported.report.provenance.reviews).toBe('user-provided')
-  expect(exported.report.complianceRisks).toEqual([])
+  // 导入会挂载所涉市场的内置政策，因此合规风险不再是空数组：
+  // 断言风险确实来自政策证据（而不是凭空生成），比旧的"等于空"更强。
+  expect(exported.report.complianceRisks.length).toBeGreaterThan(0)
+  expect(exported.report.complianceRisks.every((risk: { evidence: Array<{ evidenceType: string }> }) => risk.evidence.some((item) => item.evidenceType === 'policy'))).toBe(true)
   await page.getByRole('button', { name: /数据准备/ }).click()
   await openAdvanced(page, '仅替换演示评论')
   await page.getByRole('button', { name: '恢复默认数码快充样例' }).click()

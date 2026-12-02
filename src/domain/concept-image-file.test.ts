@@ -195,7 +195,7 @@ describe('concept image binary and local persistence', () => {
     expect(await db.analysisRuns.get(run.id)).toEqual(run)
     expect(await db.settings.get('sentinel')).toEqual({ key: 'sentinel', value: 'unchanged' })
     expect(await db.conceptImages.count()).toBe(0)
-    expect(db.verno).toBe(8)
+    expect(db.verno).toBe(9)
   })
 
   it('backs up an unsaved image with its original run and restores identical bytes without secrets or silent version upgrades', async () => {

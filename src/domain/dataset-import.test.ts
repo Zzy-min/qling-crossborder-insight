@@ -12,12 +12,16 @@ function preview(productCsv = products, reviewCsv = reviews) {
 }
 
 describe('seller dataset import', () => {
-  it('accepts non-preset ASIN, retains unknown values and does not import demo policies', () => {
+  it('accepts non-preset ASIN, retains unknown values and mounts builtin official policies only', () => {
     const result = preview()
     expect(result.dataset.products[0]).toMatchObject({ productId: 'MY-ASIN', rating: null, reviewCount: null, sourceUrl: null })
     expect(result.dataset.reviews[0]).toMatchObject({ productId: 'MY-ASIN', verifiedPurchase: null, sourceUrl: null })
-    expect(result.dataset.policies).toEqual([])
+    // 商品市场为 US，自动挂载 US 内置官方政策；绝不混入演示数据集的 policy。
+    expect(result.dataset.policies.length).toBeGreaterThan(0)
+    expect(result.dataset.policies.every((policy) => policy.market === 'US')).toBe(true)
+    expect(result.dataset.provenance?.policies).toBe('official')
     expect(result.dataset.provenance?.reviews).toBe('user-provided')
+    expect(result.warnings.join('')).toContain('不替代人工合规复核与法律意见')
     expect(buildInsightReport(result.dataset).dataQuality.totalReviews).toBe(1)
     expect(buildCompetitorSnapshot(result.dataset.products).medianRating).toBeNull()
   })

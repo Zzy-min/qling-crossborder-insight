@@ -2,7 +2,7 @@ import Dexie, { type Table } from 'dexie'
 import { z } from 'zod'
 import { productImportSchema, reviewImportSchema, importLimits } from './dataset-import'
 import type { FieldMapping } from './dataset-import'
-import type { DatasetBundle } from './types'
+import type { DatasetBundle, PolicyRow } from './types'
 import type { PricingAssumptions } from './market'
 import { initialProductPricing, productScenarioKey } from './product-pricing'
 import { validateAnalysisRun, reassignRun } from './analysis-run'
@@ -13,6 +13,7 @@ import { validateComplianceReview, validateComplianceCollection, reassignComplia
 import { validateTask, validateTaskBundle, reassignTaskCollection, type ValidationTask, type TaskAttachment } from './validation-task'
 import { costSetSchema, validateCostSet, type CostSet } from './cost-scenario'
 import { validateMappingTemplate, mappingTemplateLimits, type MappingTemplate } from './mapping-template'
+import { POLICY_ROW_LIMIT, policyImportSchema } from './compliance-registry'
 import type { ConceptImageFile } from './concept-image-file'
 
 export interface LegacyWorkspaceSnapshot {
@@ -29,13 +30,32 @@ export interface LegacyWorkspaceSnapshot {
   scenarios: Record<string, PricingAssumptions>
 }
 
-export interface WorkspaceSnapshot extends Omit<LegacyWorkspaceSnapshot, 'version'> {
+/**
+ * v2 工作区：政策仍被锁定为零条（历史行为）。
+ * 保留此接口是为了让 v1/v2 备份继续以原严格规则校验——旧包不能凭空多出政策。
+ */
+export interface WorkspaceSnapshotV2 extends Omit<LegacyWorkspaceSnapshot, 'version'> {
   version: 2
   pricingProductId: string
   productScenarios: Record<string, PricingAssumptions>
   legacyDraft?: { pricing: PricingAssumptions; scenarios: Record<string, PricingAssumptions> }
   costSets?: Record<string, CostSet>
 }
+
+/** 兼容别名：既有导入点使用 WorkspaceSnapshot 指代 v2 结构。 */
+export type WorkspaceSnapshot = WorkspaceSnapshotV2
+
+/**
+ * v3 工作区：解锁 policies（最多 200 条，严格校验 HTTPS 来源与合法市场），
+ * provenance.policies 支持 'builtin-official' / 'official' / 'user-provided' / 'unknown'。
+ */
+export interface WorkspaceSnapshotV3 extends Omit<WorkspaceSnapshotV2, 'version' | 'dataset'> {
+  version: 3
+  dataset: Omit<DatasetBundle, 'policies'> & { policies: PolicyRow[] }
+}
+
+/** 当前最新工作区快照版本（读写入口统一返回 v3）。 */
+export type CurrentWorkspaceSnapshot = WorkspaceSnapshotV3
 
 const amount = z.number().finite().nonnegative()
 const assumptions = z.object({ currency: z.enum(['USD', 'EUR', 'JPY', 'GBP']), price: amount,
@@ -48,15 +68,29 @@ const legacySchema = z.object({
   deduplicatedCount: z.number().int().nonnegative(), productMapping: z.record(z.string()), reviewMapping: z.record(z.string()),
   marketScope: z.enum(['US', 'EU', 'JP', 'UK', 'ALL', 'BOTH']), pricing: assumptions, scenarios: z.record(assumptions),
 }).strict()
-const schema = legacySchema.extend({ version: z.literal(2), pricingProductId: z.string().min(1),
+const v2Schema = legacySchema.extend({ version: z.literal(2), pricingProductId: z.string().min(1),
   productScenarios: z.record(assumptions), costSets: z.record(costSetSchema).optional(), legacyDraft: z.object({ pricing: assumptions, scenarios: z.record(assumptions) }).strict().optional() }).strict()
+const v3DatasetSchema = z.object({
+  products: z.array(productImportSchema).min(1).max(importLimits.products),
+  reviews: z.array(reviewImportSchema).min(1).max(importLimits.reviews),
+  policies: z.array(policyImportSchema).max(POLICY_ROW_LIMIT),
+  provenance: z.object({ products: z.literal('user-provided'), reviews: z.literal('user-provided'),
+    policies: z.enum(['official', 'builtin-official', 'user-provided', 'unknown']) }).strict(),
+}).strict()
+const v3Schema = v2Schema.omit({ version: true, dataset: true }).extend({ version: z.literal(3), dataset: v3DatasetSchema }).strict()
 
-function validateDataset(snapshot: LegacyWorkspaceSnapshot | WorkspaceSnapshot) {
+/** 把 v2（政策锁定为零）无损升级到 v3。 */
+export function upgradeWorkspaceV2ToV3(snapshot: WorkspaceSnapshotV2): WorkspaceSnapshotV3 {
+  return v3Schema.parse({ ...snapshot, version: 3 }) as unknown as WorkspaceSnapshotV3
+}
+
+function validateDataset(snapshot: LegacyWorkspaceSnapshot | WorkspaceSnapshot | WorkspaceSnapshotV3) {
   const ids = new Set(snapshot.dataset.products.map((product) => product.productId))
   if (ids.size !== snapshot.dataset.products.length || new Set(snapshot.dataset.reviews.map((review) => review.reviewId)).size !== snapshot.dataset.reviews.length) throw new Error('备份包含重复 ID')
   if (snapshot.dataset.reviews.some((review) => !ids.has(review.productId))) throw new Error('备份包含无法关联的评论')
 }
 
+/** v1 -> v2 结构升级（保留原语义：政策仍为零条）。 */
 export function upgradeWorkspace(input: unknown): WorkspaceSnapshot {
   const legacy = legacySchema.parse(input)
   validateDataset(legacy)
@@ -66,8 +100,30 @@ export function upgradeWorkspace(input: unknown): WorkspaceSnapshot {
     legacyDraft: { pricing: legacy.pricing, scenarios: legacy.scenarios } }
 }
 
-export function validateWorkspace(input: unknown): WorkspaceSnapshot {
-  const snapshot = schema.parse(input)
+/** v1/v2 备份统一升级到当前 v3 结构；v3 原样通过。 */
+export function upgradeWorkspaceToCurrent(input: unknown): CurrentWorkspaceSnapshot {
+  const version = (input as { version?: unknown } | null)?.version
+  if (version === 3) return validateWorkspace(input)
+  if (version === 2) return upgradeWorkspaceV2ToV3(validateWorkspaceV2(input))
+  return upgradeWorkspaceV2ToV3(upgradeWorkspace(input))
+}
+
+/** 严格按 v2 规则校验（政策必须为零条），用于旧版本的完整性校验。 */
+export function validateWorkspaceV2(input: unknown): WorkspaceSnapshot {
+  const parsed = v2Schema.parse(input)
+  return sharedValidate(parsed as WorkspaceSnapshot)
+}
+
+export function validateWorkspace(input: unknown): CurrentWorkspaceSnapshot {
+  if ((input as { version?: unknown } | null)?.version !== 3) throw new Error('工作区版本必须为 3，请先升级旧备份')
+  const parsed = v3Schema.parse(input)
+  if (new Set(parsed.dataset.policies.map((policy) => policy.policyId)).size !== parsed.dataset.policies.length) throw new Error('工作区政策 ID 重复')
+  return sharedValidate(parsed as WorkspaceSnapshotV3)
+}
+
+function sharedValidate<T extends WorkspaceSnapshot | WorkspaceSnapshotV3>(snapshot: T): T {
+  // 数据集完整性（产品/评论 ID 唯一、评论可关联）必须在校验链中执行，
+  // 否则孤儿评论或重复 ID 会写进工作数据库。
   validateDataset(snapshot)
   const product = snapshot.dataset.products.find((candidate) => candidate.productId === snapshot.pricingProductId)
   if (!product || product.currency !== snapshot.pricing.currency) throw new Error('定价商品不存在或币种不匹配')
@@ -85,18 +141,21 @@ export function validateWorkspace(input: unknown): WorkspaceSnapshot {
   return snapshot
 }
 
-export function workspaceBackup(snapshot: WorkspaceSnapshot): string {
-  return JSON.stringify(validateWorkspace(snapshot), null, 2)
+export function workspaceBackup(snapshot: WorkspaceSnapshotV2 | WorkspaceSnapshotV3): string {
+  return JSON.stringify(upgradeWorkspaceToCurrent(snapshot), null, 2)
 }
 
-export function readWorkspaceBackup(text: string): WorkspaceSnapshot {
+/**
+ * 读取工作区备份。v1 / v2 备份经无损升级路径转为 v3；
+ * 任一环节失败都会抛错，调用方据此整包回滚，不会写入半成品。
+ */
+export function readWorkspaceBackup(text: string): CurrentWorkspaceSnapshot {
   if (new TextEncoder().encode(text).length > importLimits.bytes) throw new Error('备份超过 20 MB')
-  const input = JSON.parse(text)
-  return input?.version === 1 ? upgradeWorkspace(input) : validateWorkspace(input)
+  return upgradeWorkspaceToCurrent(JSON.parse(text))
 }
 
-export function workspaceArchiveBackup(snapshot: WorkspaceSnapshot, runs: AnalysisRun[], reviews: HumanReview[] = [], tasks: ValidationTask[] = [], attachments: TaskAttachment[] = []): string {
-  const workspace = validateWorkspace(snapshot)
+export function workspaceArchiveBackup(snapshot: WorkspaceSnapshotV2 | WorkspaceSnapshotV3, runs: AnalysisRun[], reviews: HumanReview[] = [], tasks: ValidationTask[] = [], attachments: TaskAttachment[] = []): string {
+  const workspace = upgradeWorkspaceToCurrent(snapshot)
   const analysisRuns = runs.map(validateAnalysisRun)
   if (analysisRuns.length > 1000) throw new Error('完整备份最多包含 1,000 份分析存档，请分别导出')
   if (analysisRuns.some((run) => run.workspaceId !== workspace.id)) throw new Error('历史记录不属于当前工作区')
@@ -107,14 +166,14 @@ export function workspaceArchiveBackup(snapshot: WorkspaceSnapshot, runs: Analys
   return text
 }
 
-export function readWorkspaceArchive(text: string): { workspace: WorkspaceSnapshot; analysisRuns: AnalysisRun[]; humanReviews: HumanReview[]; validationTasks: ValidationTask[]; taskAttachments: TaskAttachment[] } {
+export function readWorkspaceArchive(text: string): { workspace: CurrentWorkspaceSnapshot; analysisRuns: AnalysisRun[]; humanReviews: HumanReview[]; validationTasks: ValidationTask[]; taskAttachments: TaskAttachment[] } {
   if (new TextEncoder().encode(text).length > importLimits.bytes) throw new Error('备份超过 20 MB')
   const parsed = JSON.parse(text)
   if (!['qling-workspace-backup/3', 'qling-workspace-backup/4', 'qling-workspace-backup/5'].includes(parsed?.schemaVersion)) return { workspace: readWorkspaceBackup(text), analysisRuns: [], humanReviews: [], validationTasks: [], taskAttachments: [] }
   const legacyEnvelope = z.object({ schemaVersion: z.literal('qling-workspace-backup/3'), workspace: z.unknown(), analysisRuns: z.array(z.unknown()).max(1000) }).strict()
   const reviewedEnvelope = legacyEnvelope.extend({ schemaVersion: z.literal('qling-workspace-backup/4'), humanReviews: z.array(z.unknown()).max(10000) }).strict()
   const envelope = z.union([legacyEnvelope, reviewedEnvelope, reviewedEnvelope.extend({ schemaVersion: z.literal('qling-workspace-backup/5'), validationTasks: z.array(z.unknown()).max(10000), taskAttachments: z.array(z.unknown()).max(2000) }).strict()]).parse(parsed)
-  const workspace = validateWorkspace(envelope.workspace)
+  const workspace = upgradeWorkspaceToCurrent(envelope.workspace)
   const analysisRuns = envelope.analysisRuns.map(validateAnalysisRun)
   if (analysisRuns.some((run) => run.workspaceId !== workspace.id) || new Set(analysisRuns.map((run) => run.id)).size !== analysisRuns.length) throw new Error('存档包含跨工作区或重复历史记录')
   const humanReviews = validateReviewCollection('humanReviews' in envelope ? envelope.humanReviews : [], analysisRuns)
@@ -123,7 +182,7 @@ export function readWorkspaceArchive(text: string): { workspace: WorkspaceSnapsh
 }
 
 export class WorkspaceDatabase extends Dexie {
-  workspaces!: Table<WorkspaceSnapshot, string>
+  workspaces!: Table<CurrentWorkspaceSnapshot, string>
   settings!: Table<{ key: string; value: string }, string>
   analysisRuns!: Table<AnalysisRun, string>
   humanReviews!: Table<HumanReview, string>
@@ -146,6 +205,15 @@ export class WorkspaceDatabase extends Dexie {
     this.version(6).stores({ workspaces: 'id,updatedAt', settings: 'key', analysisRuns: 'id,workspaceId,[workspaceId+createdAt]', humanReviews: 'id,workspaceId,runId,&[runId+revision]', validationTasks: 'id,workspaceId,runId,taskId,&[taskId+revision]', taskAttachments: 'id,workspaceId,taskId', mappingTemplates: 'id,createdAt' })
     this.version(7).stores({ conceptImages: 'id,workspaceId,runId,[workspaceId+createdAt]' })
     this.version(8).stores({ complianceReviews: 'id,workspaceId,runId,itemId,&[runId+revision]' })
+    // v9：随 Policies 解锁升级既有工作区到 version 3（政策为空、来源标记 unknown），
+    // 升级在事务内逐行执行，任一行失败则整批回滚，不留下半迁移数据。
+    this.version(9).stores({ complianceReviews: 'id,workspaceId,runId,itemId,&[runId+revision]' }).upgrade(async (transaction) => {
+      const table = transaction.table('workspaces')
+      for (const row of await table.toArray()) {
+        if ((row as { version?: unknown }).version === 3) continue
+        await table.put(upgradeWorkspaceToCurrent(row))
+      }
+    })
   }
 
   async saveConceptImage(input: ConceptImageFile, options: { signal?: AbortSignal; stillCurrent?: () => boolean } = {}): Promise<void> {
@@ -201,19 +269,20 @@ export class WorkspaceDatabase extends Dexie {
     return (await this.mappingTemplates.orderBy('createdAt').reverse().toArray()).map(validateMappingTemplate)
   }
 
-  async save(input: WorkspaceSnapshot): Promise<void> {
-    const snapshot = validateWorkspace(input)
+  async save(input: WorkspaceSnapshotV2 | WorkspaceSnapshotV3): Promise<void> {
+    // 旧版调用方仍可能传入 v1/v2 结构；统一升级到 v3 后再落库，绝不写入未升级结构。
+    const snapshot = upgradeWorkspaceToCurrent(input)
     await this.transaction('rw', this.workspaces, this.settings, async () => {
       await this.workspaces.put(snapshot)
       await this.settings.put({ key: 'activeWorkspace', value: snapshot.id })
     })
   }
 
-  async restore(): Promise<WorkspaceSnapshot | null> {
+  async restore(): Promise<CurrentWorkspaceSnapshot | null> {
     return this.transaction('r', this.workspaces, this.settings, async () => {
       const active = await this.settings.get('activeWorkspace')
       const snapshot = active ? await this.workspaces.get(active.value) : undefined
-      return snapshot ? validateWorkspace(snapshot) : null
+      return snapshot ? upgradeWorkspaceToCurrent(snapshot) : null
     })
   }
 
@@ -287,8 +356,8 @@ export class WorkspaceDatabase extends Dexie {
     return this.transaction('r', this.validationTasks, this.taskAttachments, async () => validateTaskBundle(await this.validationTasks.where('workspaceId').equals(workspaceId).toArray(), await this.taskAttachments.where('workspaceId').equals(workspaceId).toArray(), runs))
   }
 
-  async restoreArchive(snapshot: WorkspaceSnapshot, runs: AnalysisRun[], stillCurrent = () => true, reviews: HumanReview[] = [], tasks: ValidationTask[] = [], attachments: TaskAttachment[] = [], images: ConceptImageFile[] = [], compliance: ComplianceReview[] = []): Promise<AnalysisRun[]> {
-    const workspace = validateWorkspace(snapshot)
+  async restoreArchive(snapshot: WorkspaceSnapshotV2 | WorkspaceSnapshotV3, runs: AnalysisRun[], stillCurrent = () => true, reviews: HumanReview[] = [], tasks: ValidationTask[] = [], attachments: TaskAttachment[] = [], images: ConceptImageFile[] = [], compliance: ComplianceReview[] = []): Promise<AnalysisRun[]> {
+    const workspace = upgradeWorkspaceToCurrent(snapshot)
     const restored = runs.map((run) => reassignRun(run, workspace.id))
     const checkedReviews = validateReviewCollection(reviews, runs)
     const previous = new Map(runs.map((run, index) => [run.id, { before: run, after: restored[index] }]))

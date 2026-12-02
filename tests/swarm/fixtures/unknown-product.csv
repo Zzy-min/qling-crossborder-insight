@@ -1,0 +1,2 @@
+reviewId,productId,locale,rating,title,body,reviewedAt,verifiedPurchase,sourceUrl
+swarm-unknown-1,missing-product,en-US,2,Hot,Charger gets hot.,2026-07-01,true,fixture:swarm/unknown-1

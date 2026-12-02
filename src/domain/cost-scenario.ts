@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { canonicalJson, sha256Hex } from './integrity'
+import { evaluateTariff, tariffEngineVersion } from './tariff-engine'
 
 export const costFormulaVersion = 'qling-contribution/1'
 const currencySchema = z.enum(['USD', 'EUR', 'JPY', 'GBP'])
@@ -104,6 +105,24 @@ export interface ContributionResult {
 export function initialCostScenario(target: CostScenario['target'], kind: CostScenario['kind']): CostScenario {
   const unknown = (): CostItem => ({ value: null, status: 'unknown', currency: target.currency, identity: 'user-assumption', source: null, updatedAt: null })
   return { schemaVersion: 'qling-cost-scenario/1', kind, target: { ...target }, price: unknown(), landedMode: 'combined', costs: Object.fromEntries(costKeys.map(key => [key, unknown()])) as CostScenario['costs'], omittedCosts: [] }
+}
+
+/**
+ * 用确定性税费引擎为情景生成"参考关税估算"。
+ *
+ * 纪律：估算只作为参考附注，**绝不**覆盖用户在 freightDuty 中自填的金额，
+ * 也不参与 contributionPerUnit 的计算——否则等于让引擎替用户决定报关成本。
+ */
+export function describeTariffEstimate(scenario: CostScenario, rawTariffInput: unknown): { perUnit: number | null; note: string } {
+  let result
+  try { result = evaluateTariff(rawTariffInput) } catch { return { perUnit: null, note: '税费估算输入不完整或非法，未生成参考估算。' } }
+  if (result.status !== 'estimated' || result.totalPerUnit === null) {
+    return { perUnit: null, note: `税费参考估算不可用：${result.unknownReasons.join('；') || '输入不足以计算'}（引擎 ${tariffEngineVersion}）。` }
+  }
+  const target = scenario.target
+  const marketNote = result.market === target.market ? '' : `注意：估算市场 ${result.market} 与情景市场 ${target.market} 不一致。`
+  const currencyNote = result.currency === target.currency ? '' : `注意：估算币种 ${result.currency} 与情景币种 ${target.currency} 不一致，不可直接相减。`
+  return { perUnit: result.totalPerUnit, note: `参考关税估算 ${result.currency} ${result.totalPerUnit.toFixed(2)}/件（引擎 ${tariffEngineVersion}，${result.entryDate}）；仅供核对，不替代报关行归类。${marketNote}${currencyNote}` }
 }
 
 export function evaluateCostScenario(value: unknown): { scenario: CostScenario; result: ContributionResult; scenarioDigest: string } {

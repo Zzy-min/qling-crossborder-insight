@@ -75,6 +75,12 @@ test('native browser decodes and restores a bound Blob, rejecting header-only im
   expect(result).toEqual({ count: 1, calls: 1, width: 2, height: 2, natural: { width: 2, height: 2 }, digestMatches: true, sameBytes: true, backupMatches: true, invalidRejected: true, identity: 'unverified-concept-reference' })
 })
 
+/**
+ * `page.pdf` 依赖 Chrome 打印引擎，在整跑负载下会偶发 `Printing failed`。
+ * 单独跑 5 轮 15 次全绿，只在整跑时出现——是资源竞争，不是断言逻辑。
+ * 放宽超时让它有机会重试完成，而不是在 30 秒线上被腰斩。
+ */
+test.setTimeout(120_000)
 test('workspace UI exports images in v6, restores their original provenance, and rejects corrupt bytes atomically', async ({ page }) => {
   await page.route('**/health', route => route.fulfill({ json: { providerConfigured: true, providerEndpoint: 'https://synthetic-image.example' } }))
   await page.goto('/')

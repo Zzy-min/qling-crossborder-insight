@@ -224,7 +224,7 @@ export interface DatasetBundle {
   policies: PolicyRow[]
 }
 
-export type SourceKind = 'demo' | 'user-provided' | 'official' | 'unknown'
+export type SourceKind = 'demo' | 'user-provided' | 'official' | 'builtin-official' | 'unknown'
 
 export interface DatasetProvenance {
   products: SourceKind

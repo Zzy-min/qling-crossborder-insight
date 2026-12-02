@@ -1,47 +1,64 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { buildInsightReport, buildInsightReportFromAnalysis } from './domain/analysis'
-import { CsvValidationError, parseReviewCsvDetailed } from './domain/csv'
-import type { AnalysisStage, DatasetBundle, EvidenceRef, InsightReport } from './domain/types'
-import { buildCompetitorSnapshot, buildPricingScenario, pricingSeed } from './domain/market'
-import { sampleDataset } from './fixtures/usbCChargers'
-import { CATEGORY_PRESETS, type CategoryPreset } from './fixtures/categories'
-import { EvidenceContractError, ProxyProvider } from './providers/provider'
-import { scopeDataset, type MarketScope } from './domain/scope'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { buildInsightReport } from './domain/analysis'
+import type { AnalysisStage, DatasetBundle, EvidenceRef } from './domain/types'
 import { currencyForMarket, marketLabel } from './domain/labels'
+import { scopeDataset, type MarketScope } from './domain/scope'
+import type { CategoryPreset } from './fixtures/categories'
+import { buildCompetitorSnapshot } from './domain/market'
+import { initialCostSet } from './domain/cost-scenario'
+import { productScenarioKey } from './domain/product-pricing'
 import { buildReportExport, reportSchemaVersion } from './domain/report-export'
-import { buildComplianceSummary, complianceReviewBackup, type ComplianceReview } from './domain/compliance-review'
-import { ComplianceReviewPanel } from './components/ComplianceReviewPanel'
 import { WorkspaceUtilityPanel } from './components/WorkspaceUtilityPanel'
 import { evidenceBindingNote, provenanceSummary } from './domain/provenance'
 import { WorkspaceShell, type WorkspaceStep } from './components/WorkspaceShell'
-import { DataPreparation, type ImportErrorDetail } from './components/DataPreparation'
+import { DataPreparation } from './components/DataPreparation'
 import { DecisionOverview } from './components/DecisionOverview'
 import { EvidenceDrawer, type EvidenceSelection } from './components/EvidenceDrawer'
 import { EvidenceWorkspace } from './components/EvidenceWorkspace'
-import { ReportView } from './components/ReportView'
-import type { DatasetImportResult } from './components/DatasetImport'
+import { lazy, Suspense } from 'react'
 import { workspaceDatabase, workspaceBackup, readWorkspaceBackup } from './domain/workspace'
-import type { WorkspaceSnapshot } from './domain/workspace'
-import type { PricingAssumptions } from './domain/market'
-import { initialProductPricing, pricingForProduct, productScenarioKey } from './domain/product-pricing'
-import type { ProductRow } from './domain/types'
-import { createAnalysisRun, analysisRunBackup, validateAnalysisRun } from './domain/analysis-run'
-import type { AnalysisRun } from './domain/analysis-run'
-import { AnalysisHistory } from './components/AnalysisHistory'
-const SavedConceptImages = lazy(() => import('./components/SavedConceptImages').then(module => ({ default: module.SavedConceptImages })))
-import type { HistoryEntry } from './components/AnalysisHistory'
-import { buildReviewSummary, createHumanReview } from './domain/human-review'
-import type { HumanReview } from './domain/human-review'
-import type { QuoteAnchor, ReviewSentiment } from './domain/types'
-import { ReviewPanel } from './components/ReviewPanel'
-import { AnalysisBatchCache, analyzeBatches, completedBatchDataset, BatchPlanError } from './domain/analysis-batch'
-import type { BatchRun } from './domain/types'
 import { BatchRunNotice } from './components/BatchRunNotice'
+import { ReportView } from './components/ReportView'
 import { CostScenarioPanel } from './components/CostScenarioPanel'
-import { initialCostSet, type CostSet } from './domain/cost-scenario'
-import { buildValidationTaskSummary, type ValidationTask, type TaskAttachment } from './domain/validation-task'
-import { ValidationTaskPanel } from './components/ValidationTaskPanel'
-import { AnalysisComparisonPanel } from './components/AnalysisComparisonPanel'
+import { emptyTariffDraft } from './domain/tariff-draft'
+const TariffFormPanel = lazy(() => import('./components/TariffFormPanel').then(m => ({ default: m.TariffFormPanel })))
+import { draftFromInput, draftReadyToEvaluate, loadTariffDraft, saveTariffDraft, tariffDraftFreshness } from './domain/tariff-draft'
+import { defaultRestockPolicy, emptySkuSnapshot } from './domain/restock-presets'
+const RestockPanel = lazy(() => import('./components/RestockPanel').then(m => ({ default: m.RestockPanel })))
+const ApprovalPanel = lazy(() => import('./components/ApprovalPanel').then(m => ({ default: m.ApprovalPanel })))
+
+/**
+ * 解读文案端口：走后端代理，key 永远不进浏览器。
+ *
+ * 模块级常量而不是内联箭头函数——内联会让每次渲染都产生新引用，
+ * ApprovalPanel 的 effect 就会无限重跑。
+ */
+const explainPort: ExplainerPort = async ({ payload, signal }) => {
+  const response = await fetch('/api/explain-restock', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    // 只声明期望的提示词版本，不发送内容：提示词是服务端资产，
+    // 由客户端提供等于把服务端的付费 key 开放成任意指令执行通道。
+    body: JSON.stringify({ promptVersion: RESTOCK_EXPLAINER_PROMPT_VERSION, payload }),
+    signal,
+  })
+  if (!response.ok) throw new Error(`代理返回 ${response.status}`)
+  const body = await response.json() as { output?: unknown }
+  if (body.output === undefined) throw new Error('代理未返回 output')
+  return body.output
+}
+import { evaluateSkuRestock, type RestockEvaluation, type RestockPolicy } from './domain/restock-engine'
+import type { ExplainerPort } from './domain/restock-explain-runner'
+import { RESTOCK_EXPLAINER_PROMPT_VERSION } from './domain/restock-explainer'
+import { validateAnalysisRun } from './domain/analysis-run'
+import { ReportArchiveTools } from './components/ReportArchiveTools'
+import { useWorkspaceState } from './hooks/useWorkspaceState'
+import { useAnalysisArchive } from './hooks/useAnalysisArchive'
+import { useComplianceState } from './hooks/useComplianceState'
+import { useAiGateway } from './hooks/useAiGateway'
+import { useConceptImages } from './hooks/useConceptImages'
+import { useAnalysisRunner } from './hooks/useAnalysisRunner'
+import type { ConceptImageState } from './hooks/useConceptImages'
 
 const analysisStages: Array<{ id: AnalysisStage; label: string }> = [
   { id: 'validation', label: '数据校验' },
@@ -53,19 +70,6 @@ const analysisStages: Array<{ id: AnalysisStage; label: string }> = [
 ]
 
 const conceptImageStorageKey = 'qling-concept-images'
-
-function readStoredConceptImages(apiBase: string) {
-  try {
-    const parsed = JSON.parse(sessionStorage.getItem(conceptImageStorageKey) || '{}') as Record<string, unknown>
-    return Object.fromEntries(Object.entries(parsed).flatMap(([conceptId, imageId]) => (
-      typeof imageId === 'string' && /^[a-f0-9]{16}$/.test(imageId)
-        ? [[conceptId, { status: 'ready' as const, url: `${apiBase}/api/images/${imageId}`, imageId }]]
-        : []
-    )))
-  } catch {
-    return {}
-  }
-}
 
 function storeConceptImages(images: Record<string, { imageId?: string }>) {
   const stored = Object.fromEntries(Object.entries(images).flatMap(([conceptId, image]) => (
@@ -83,69 +87,27 @@ function evidenceMarket(evidence: EvidenceRef, dataset: DatasetBundle) {
 }
 
 export function App() {
-  const [selectedCategory, setSelectedCategory] = useState<CategoryPreset>(CATEGORY_PRESETS[0])
-  const [dataset, setDataset] = useState<DatasetBundle>(sampleDataset)
-  const [marketScope, setMarketScope] = useState<MarketScope>('BOTH')
-  const [sourceLabel, setSourceLabel] = useState('内置演示样例')
-  const [deduplicatedCount, setDeduplicatedCount] = useState(0)
-  const [importError, setImportError] = useState<ImportErrorDetail | null>(null)
+  // 工作区 / 数据集 / 定价草稿状态机已收敛到 useWorkspaceState。
+  const ws = useWorkspaceState()
+  const {
+    selectedCategory, setSelectedCategory, dataset, setDataset, marketScope, setMarketScope,
+    sourceLabel, setSourceLabel, deduplicatedCount, setDeduplicatedCount, importError, setImportError,
+    workspace, storageStatus, setStorageStatus, storageReady, setStorageReady, backupInProgress, setBackupInProgress,
+    costSets, setCostSets, price, setPrice, landedCost, setLandedCost, platformRate, setPlatformRate, adRate, setAdRate,
+    pricingCurrency, setPricingCurrency, fixedLaunchCost, setFixedLaunchCost, pricingProductId, setPricingProductId,
+    scopedDataset, pricingProduct, pricingScenario, backupBusy, saveQueue, saveRevision, scenarioHistory,
+    lastRealWorkspace, setWorkspace, applyWorkspace, currentSnapshot, importDataset, handleCsvFile,
+    resetDemo, selectPricingProduct, selectPricingCurrency,
+  } = ws
   const [activeStep, setActiveStep] = useState<WorkspaceStep>('data')
   const [selection, setSelection] = useState<EvidenceSelection | null>(null)
-  const [analysisStage, setAnalysisStage] = useState<AnalysisStage | null>(null)
-  const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null)
-  const [storageStatus, setStorageStatus] = useState('正在恢复本地工作区…')
-  const [storageReady, setStorageReady] = useState(false)
-  const [backupInProgress, setBackupInProgress] = useState(false)
-  const backupBusy = useRef(false)
-  const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
-  const saveRevision = useRef(0)
-  const scenarioHistory = useRef<Record<string, PricingAssumptions>>({})
-  const [costSets, setCostSets] = useState<Record<string, CostSet>>({})
-  const lastRealWorkspace = useRef<WorkspaceSnapshot | null>(null)
-  const [history, setHistory] = useState<HistoryEntry[]>([])
-  const [historyStatus, setHistoryStatus] = useState('')
-  const [historyLoaded, setHistoryLoaded] = useState(false)
-  const [historicalRun, setHistoricalRun] = useState<AnalysisRun | null>(null)
-  const [humanReviews, setHumanReviews] = useState<HumanReview[]>([])
-  const [reviewStatus, setReviewStatus] = useState('')
-  const [reviewSaving, setReviewSaving] = useState(false)
-  const [failedReviews, setFailedReviews] = useState<Record<string, HumanReview>>({})
-  const reviewBusy = useRef(false)
-  const [validationTasks, setValidationTasks] = useState<ValidationTask[]>([])
-  const [taskFiles, setTaskFiles] = useState<TaskAttachment[]>([])
-  const [taskStatus, setTaskStatus] = useState('')
-  const [taskSaving, setTaskSaving] = useState(false)
-  const taskBusy = useRef(false)
-  const [complianceReviews, setComplianceReviews] = useState<ComplianceReview[]>([])
-  const [complianceStatus, setComplianceStatus] = useState('')
-  const [complianceLoaded, setComplianceLoaded] = useState(false)
-  const [complianceSaving, setComplianceSaving] = useState(false)
-  const [failedComplianceReviews, setFailedComplianceReviews] = useState<Record<string, ComplianceReview>>({})
-  const complianceBusy = useRef(false)
-  const [failedTasks, setFailedTasks] = useState<Record<string, { record: ValidationTask; files: TaskAttachment[] }>>({})
   const workspaceIdentity = useRef<string | null>(null)
-  const scopedDataset = useMemo(() => scopeDataset(dataset, marketScope), [dataset, marketScope])
   const fixtureReport = useMemo(() => buildInsightReport(scopedDataset, undefined, { deduplicatedCount }), [scopedDataset, deduplicatedCount])
-  const [report, setReport] = useState<InsightReport>(fixtureReport)
-  const [aiConfigured, setAiConfigured] = useState(false)
+
   const [onlineEnabled, setOnlineEnabled] = useState(false)
-  const [imageIncomplete, setImageIncomplete] = useState(false)
-  const imageIncompleteRef = useRef(false)
-  imageIncompleteRef.current = imageIncomplete
-  const reportSelection = useRef<string | null>(null)
-  reportSelection.current = historicalRun?.id ?? null
-  const [providerOrigin, setProviderOrigin] = useState('提供商地址未知')
-  const [aiStatus, setAiStatus] = useState<'checking' | 'offline' | 'ready' | 'running' | 'fallback'>('checking')
-  const [analysisError, setAnalysisError] = useState('')
-  const [conceptImages, setConceptImages] = useState<Record<string, { status: 'running' | 'ready' | 'error'; url?: string; message?: string; imageId?: string }>>({})
-  const analysisVersion = useRef(0)
-  const analysisController = useRef<AbortController | null>(null)
-  const [batchProgress, setBatchProgress] = useState<BatchRun | null>(null)
-  const batchCache = useMemo(() => new AnalysisBatchCache(), [])
-  const stageTimers = useRef<number[]>([])
-  const proxyProvider = useMemo(() => new ProxyProvider({ baseUrl: import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8787' }), [])
-  const apiBase = (import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8787').replace(/\/$/, '')
-  const conceptImagesRestored = useRef(false)
+  const { proxyProvider, apiBase, aiConfigured, aiStatus, setAiStatus, providerOrigin } = useAiGateway()
+  // 参考图与"图片未完成"状态已收敛到 useConceptImages。
+  const { conceptImages, setConceptImages, forgetConceptImage, imageIncomplete, setImageIncomplete, imageIncompleteRef, reportSelection } = useConceptImages({ fixtureReport, apiBase })
   
   const competitorSnapshots = useMemo(() => {
     const groups = scopedDataset.products.reduce((result, product) => {
@@ -157,19 +119,109 @@ export function App() {
     return [...groups.values()].map(buildCompetitorSnapshot)
   }, [scopedDataset.products])
 
-  const [price, setPrice] = useState(39.99)
-  const [landedCost, setLandedCost] = useState<number | null>(18)
-  const [platformRate, setPlatformRate] = useState<number | null>(0.15)
-  const [adRate, setAdRate] = useState<number | null>(0.12)
-  const [pricingCurrency, setPricingCurrency] = useState<'USD' | 'EUR' | 'JPY' | 'GBP'>('USD')
-  const [fixedLaunchCost, setFixedLaunchCost] = useState<number | null>(2500)
-  const [pricingProductId, setPricingProductId] = useState<string | null>(null)
-  const pricingProduct = workspace ? dataset.products.find((product) => product.productId === pricingProductId) : undefined
-  const pricingScenario = useMemo(() => buildPricingScenario({
-    currency: pricingCurrency, price, landedCost, platformRate, adRate, fixedLaunchCost,
-  }, pricingProduct ? { productId: pricingProduct.productId, market: pricingProduct.market, currency: pricingProduct.currency } : undefined), [pricingCurrency, price, landedCost, platformRate, adRate, fixedLaunchCost, pricingProduct])
   const pricing = pricingScenario.result
+  // 税费估算草稿：只服务参考附注，与成本字段解耦，绝不回写 landedCost / freightDuty。
+  const [tariffDraft, setTariffDraft] = useState(() => emptyTariffDraft(pricingProduct && (pricingProduct.market === 'EU' || pricingProduct.market === 'JP' || pricingProduct.market === 'UK') ? pricingProduct.market : 'US'))
+  const [tariffOpen, setTariffOpen] = useState(false)
+  const [tariffSavedAt, setTariffSavedAt] = useState<string | null>(null)
+  const [tariffConfirmation, setTariffConfirmation] = useState<'draft' | 'confirmed'>('draft')
+  const [tariffSaveError, setTariffSaveError] = useState<string | null>(null)
+  const [restockOpen, setRestockOpen] = useState(false)
+  const [restockEvaluation, setRestockEvaluation] = useState<RestockEvaluation | null>(null)
+  const [restockError, setRestockError] = useState<string | null>(null)
+  const [restockBusy, setRestockBusy] = useState(false)
+  const [restockSnapshot, setRestockSnapshot] = useState(() => emptySkuSnapshot('', '', 'US'))
+  const [restockPolicy, setRestockPolicy] = useState<RestockPolicy>(defaultRestockPolicy)
+  const tariffProductKey = pricingProduct ? `${pricingProduct.productId}:${pricingProduct.market}` : null
+  // 只在商品/市场切换时读一次草稿，避免覆盖用户正在输入的内容。
+  useEffect(() => {
+    if (!pricingProduct) { setTariffSavedAt(null); setTariffConfirmation('draft'); return }
+    let cancelled = false
+    const market = pricingProduct.market === 'EU' || pricingProduct.market === 'JP' || pricingProduct.market === 'UK' ? pricingProduct.market : 'US'
+    void (async () => {
+      const record = await loadTariffDraft(workspaceDatabase.settings, pricingProduct.productId, market)
+      if (cancelled) return
+      if (!record) { setTariffSavedAt(null); setTariffConfirmation('draft'); return }
+      setTariffDraft(record.input)
+      setTariffSavedAt(record.updatedAt)
+      setTariffConfirmation(record.confirmation)
+    })()
+    return () => { cancelled = true }
+  }, [tariffProductKey])
+
+  const tariffFreshnessNote = tariffSavedAt && tariffConfirmation === 'confirmed'
+    ? tariffDraftFreshness(draftFromInput(pricingProduct?.productId ?? '', tariffDraft.market, tariffDraft, tariffSavedAt)).note
+    : null
+
+  /**
+   * 补货评估：使用当前税费草稿（仅当其可计算时），否则明确按「未关联税费」处理。
+   * 不自动代入任何默认税率——那会让毛利看起来比实际更好。
+   */
+  const handleEvaluateRestock = async () => {
+    setRestockBusy(true)
+    setRestockError(null)
+    try {
+      const tariffReady = draftReadyToEvaluate(draftFromInput(restockSnapshot.productId || 'unknown', tariffDraft.market, tariffDraft))
+      const evaluation = await evaluateSkuRestock(
+        restockSnapshot,
+        restockPolicy,
+        tariffReady ? tariffDraft : null,
+      )
+      setRestockEvaluation(evaluation)
+    } catch (caught) {
+      setRestockError(caught instanceof Error ? `补货评估失败：${caught.message}` : '补货评估失败')
+    } finally {
+      setRestockBusy(false)
+    }
+  }
+  const handleSaveTariffDraft = async (next: typeof tariffDraft) => {
+    if (!pricingProduct) return
+    try {
+      const record = await saveTariffDraft(workspaceDatabase.settings, draftFromInput(pricingProduct.productId, next.market, next))
+      setTariffSavedAt(record.updatedAt)
+      setTariffSaveError(null)
+    } catch (caught) {
+      setTariffSaveError(caught instanceof Error ? `草稿保存失败：${caught.message}` : '草稿保存失败')
+    }
+  }
+
+  const handleConfirmTariffDraft = async (next: typeof tariffDraft) => {
+    if (!pricingProduct) return
+    if (!draftReadyToEvaluate(draftFromInput(pricingProduct.productId, next.market, next))) {
+      setTariffSaveError('填写报关日期后才能标记为已核对。')
+      return
+    }
+    try {
+      const record = await saveTariffDraft(workspaceDatabase.settings, { ...draftFromInput(pricingProduct.productId, next.market, next), confirmation: 'confirmed' })
+      setTariffSavedAt(record.updatedAt)
+      setTariffConfirmation('confirmed')
+      setTariffSaveError(null)
+    } catch (caught) {
+      setTariffSaveError(caught instanceof Error ? `草稿确认失败：${caught.message}` : '草稿确认失败')
+    }
+  }
+
   const costSet = pricingProduct ? costSets[productScenarioKey(pricingProduct)] : undefined
+  // 历史 / 人工复核 / 验证任务三套存档已收敛到 useAnalysisArchive。
+  const {
+    history, setHistory, historyStatus, setHistoryStatus, historyLoaded, setHistoryLoaded, historicalRun, setHistoricalRun, humanReviews, setHumanReviews,
+    reviewStatus, setReviewStatus, reviewSaving, failedReviews, validationTasks, taskFiles,
+    taskStatus, setTaskStatus, taskSaving, failedTasks, setValidationTasks, setTaskFiles, reviewSummary, taskSummary,
+    failedReview, failedTask, persistReview, saveReview, backupFailedReview, persistTask,
+    backupFailedTask, recordAnalysis, persistRun, downloadRun,
+  } = useAnalysisArchive({
+    // 必须传 scopedDataset（已按市场过滤），不是原始 dataset：存档快照记录的是本次分析的数据范围，
+    // 传原始数据会让 createAnalysisRun 的严格校验失败，导致历史永远存不进去。
+    workspaceId: workspace?.id ?? null, sourceLabel, marketScope, dataset: scopedDataset, pricingScenario, costSet,
+  })
+  reportSelection.current = historicalRun?.id ?? null
+
+  // 合规复核状态已收敛到 useComplianceState。
+  const {
+    complianceReviews, setComplianceReviews, complianceStatus, setComplianceStatus, complianceLoaded, setComplianceLoaded,
+    complianceSaving, failedComplianceReviews, complianceBusy, complianceGate, complianceGateRef,
+    complianceSummary, failedComplianceReview, persistCompliance, backupFailedCompliance,
+  } = useComplianceState({ workspaceId: workspace?.id ?? null, historicalRun })
 
   useEffect(() => {
     let active = true
@@ -203,155 +255,41 @@ export function App() {
     return () => { active = false }
   }, [workspace?.id])
 
-  const selectedReviews = useMemo(() => historicalRun ? humanReviews.filter((record) => record.runId === historicalRun.id) : [], [historicalRun, humanReviews])
-  const reviewSummary = useMemo(() => historicalRun ? buildReviewSummary(historicalRun, selectedReviews) : undefined, [historicalRun, selectedReviews])
-  const failedReview = historicalRun ? failedReviews[historicalRun.id] : undefined
-  const selectedTasks = useMemo(() => historicalRun ? validationTasks.filter(task => task.runId === historicalRun.id) : [], [historicalRun, validationTasks])
-  const taskSummary = useMemo(() => historicalRun ? buildValidationTaskSummary(historicalRun, selectedTasks) : undefined, [historicalRun, selectedTasks])
-  const failedTask = historicalRun ? failedTasks[historicalRun.id] : undefined
-  const selectedComplianceReviews = useMemo(() => historicalRun ? complianceReviews.filter(record => record.runId === historicalRun.id) : [], [historicalRun, complianceReviews])
-  const complianceSummary = useMemo(() => historicalRun && complianceLoaded ? buildComplianceSummary(historicalRun, selectedComplianceReviews) : undefined, [historicalRun, complianceLoaded, selectedComplianceReviews])
-  const failedComplianceReview = historicalRun ? failedComplianceReviews[historicalRun.id] : undefined
-  const complianceGate = useMemo(() => ({ blocked: !!workspace && (!complianceLoaded || complianceSaving || Object.values(failedComplianceReviews).some(record => record.workspaceId === workspace.id)), records: complianceReviews }), [workspace?.id, complianceLoaded, complianceSaving, failedComplianceReviews, complianceReviews])
-  const complianceGateRef = useRef(complianceGate)
   complianceGateRef.current = complianceGate
 
-  async function persistCompliance(record: ComplianceReview) {
-    if (complianceBusy.current || workspaceIdentity.current !== record.workspaceId) return
-    complianceBusy.current = true; setComplianceSaving(true); setComplianceStatus('合规复核保存中，尚未计入统计')
-    try {
-      await workspaceDatabase.saveComplianceReview(record)
-      if (workspaceIdentity.current !== record.workspaceId) return
-      setFailedComplianceReviews(current => { const next = { ...current }; delete next[record.runId]; return next })
-      setComplianceReviews(current => [...current.filter(entry => entry.id !== record.id), record])
-      setComplianceStatus('合规复核已保存到本机；原分析、评分与建议未改写')
-    } catch {
-      setFailedComplianceReviews(current => ({ ...current, [record.runId]: record }))
-      if (workspaceIdentity.current === record.workspaceId) setComplianceStatus('合规复核未保存：存储失败、额度不足或修订冲突。尚未计入统计；可重试或下载未保存备份。')
-    } finally { complianceBusy.current = false; setComplianceSaving(false) }
-  }
 
-  function backupFailedCompliance() {
-    if (!failedComplianceReview || !historicalRun) return
-    try {
-      const content = complianceReviewBackup(historicalRun, [...selectedComplianceReviews, failedComplianceReview])
-      const url = URL.createObjectURL(new Blob([content], { type: 'application/json' }))
-      const link = document.createElement('a'); link.href = url; link.download = 'qling-unsaved-compliance-backup-v1.json'; link.click(); URL.revokeObjectURL(url)
-      setComplianceStatus('已发起未保存合规复核备份下载；不表示已写入数据库，含私有资料')
-    } catch { setComplianceStatus('未保存合规备份未导出：修订链或内容校验失败，请保留当前数据并核对') }
-  }
 
-  async function persistTask(record: ValidationTask, files: TaskAttachment[] = []) {
-    if (taskBusy.current) return
-    taskBusy.current = true; setTaskSaving(true); setTaskStatus('任务保存中，尚未更新已保存状态')
-    try {
-      await workspaceDatabase.saveValidationTask(record, files)
-      setFailedTasks(current => { const next = { ...current }; delete next[record.runId]; return next })
-      if (workspaceIdentity.current !== record.workspaceId) return
-      setValidationTasks(current => [...current.filter(saved => saved.id !== record.id), record])
-      setTaskFiles(current => [...current, ...files.filter(file => !current.some(saved => saved.id === file.id))])
-      setTaskStatus('验证任务已保存到本机；原分析、假设及成本快照未改写')
-    } catch {
-      setFailedTasks(current => ({ ...current, [record.runId]: { record, files } }))
-      if (workspaceIdentity.current === record.workspaceId) setTaskStatus('任务未保存：存储失败、额度不足或修订冲突；已保存状态未改变。可重试或下载未保存备份，冲突需刷新核对。')
-    } finally { taskBusy.current = false; setTaskSaving(false) }
-  }
 
-  function backupFailedTask() {
-    if (!failedTask || !historicalRun) return
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ schemaVersion: 'qling-unsaved-task/1', saved: false, analysisRun: historicalRun, previousRecords: selectedTasks, previousFiles: taskFiles.filter(file => file.taskId === failedTask.record.taskId), ...failedTask }, null, 2)], { type: 'application/json' }))
-    const link = document.createElement('a'); link.href = url; link.download = 'qling-unsaved-task.json'; link.click(); URL.revokeObjectURL(url)
-  }
 
-  async function persistReview(record: HumanReview) {
-    if (reviewBusy.current) return
-    reviewBusy.current = true
-    setReviewSaving(true)
-    setReviewStatus('保存中，尚未确认；原预测保持不变')
-    try {
-      await workspaceDatabase.saveHumanReview(record)
-      setFailedReviews((current) => { const next = { ...current }; delete next[record.runId]; return next })
-      if (workspaceIdentity.current !== record.workspaceId) return
-      setHumanReviews((current) => [...current.filter((existing) => existing.id !== record.id), record])
-      setReviewStatus('复核已保存到本机；确认统计已更新，原预测与评分未改写')
-    } catch {
-      setFailedReviews((current) => ({ ...current, [record.runId]: record }))
-      if (workspaceIdentity.current === record.workspaceId) setReviewStatus('复核未保存：存储失败或修订冲突。尚未计入确认统计；可重试或下载备份，冲突需刷新后重试。')
-    } finally { reviewBusy.current = false; setReviewSaving(false) }
-  }
 
-  function saveReview(themeId: string, anchor: QuoteAnchor, decision: HumanReview['decision'], sentiment: ReviewSentiment | null, reason: string) {
-    if (!historicalRun || !historyLoaded || reviewBusy.current || failedReview || !history.some((entry) => entry.run.id === historicalRun.id && entry.status === 'saved')) return
-    try {
-      const revision = Math.max(0, ...selectedReviews.map((record) => record.revision)) + 1
-      void persistReview(createHumanReview(historicalRun, themeId, anchor, decision, sentiment, reason, revision))
-    } catch { setReviewStatus('复核未保存：理由或引用格式不正确，原预测未改动') }
-  }
 
-  function backupFailedReview() {
-    if (!failedReview || !historicalRun) return
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ schemaVersion: 'qling-unsaved-review/1', saved: false, analysisRun: historicalRun, record: failedReview }, null, 2)], { type: 'application/json' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = 'qling-unsaved-review.json'
-    link.click()
-    URL.revokeObjectURL(url)
-  }
 
-  async function persistRun(run: AnalysisRun) {
-    if (workspaceIdentity.current === run.workspaceId) setHistory((entries) => entries.map((entry) => entry.run.id === run.id ? { ...entry, status: 'saving' } : entry))
-    try {
-      await workspaceDatabase.saveAnalysisRun(run)
-      if (workspaceIdentity.current !== run.workspaceId) return
-      setHistory((entries) => entries.map((entry) => entry.run.id === run.id ? { ...entry, status: 'saved' } : entry))
-      setHistoryStatus('分析存档已保存到本机')
-    } catch {
-      if (workspaceIdentity.current !== run.workspaceId) return
-      setHistory((entries) => entries.map((entry) => entry.run.id === run.id ? { ...entry, status: 'error' } : entry))
-      setHistoryStatus('历史未保存：存储失败或额度不足，内存报告可单独下载备份')
-    }
-  }
 
-  function recordAnalysis(savedReport: InsightReport, outcome: AnalysisRun['outcome']) {
-    if (!workspace) return
-    try {
-      const run = createAnalysisRun(workspace.id, savedReport, { category: '用户商品集合', sourceLabel, marketScope, dataset: scopedDataset, pricingScenario, ...(costSet ? { costSet } : {}) }, outcome)
-      setHistory((entries) => [{ run, status: 'saving' }, ...entries])
-      void persistRun(run)
-    } catch { setHistoryStatus('历史未保存：当前输入或报告未通过存档校验，当前报告仍可查看') }
-  }
 
-  function downloadRun(run: AnalysisRun) {
-    const url = URL.createObjectURL(new Blob([analysisRunBackup(run)], { type: 'application/json' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `qling-analysis-${run.id}.json`
-    link.click()
-    URL.revokeObjectURL(url)
-  }
   
   const canAnalyze = scopedDataset.products.length > 0 && scopedDataset.reviews.length > 0
   const onlineScopeSupported = !!workspace || (scopedDataset.reviews.length <= 1000 && new Blob([JSON.stringify(scopedDataset)]).size < 900_000)
 
-  function applyWorkspace(snapshot: WorkspaceSnapshot) {
-    saveRevision.current += 1
-    setWorkspace(snapshot)
-    setDataset(snapshot.dataset)
-    setSourceLabel(`用户工作区 · ${snapshot.name}`)
-    setDeduplicatedCount(snapshot.deduplicatedCount)
-    setMarketScope(snapshot.marketScope)
-    scenarioHistory.current = { ...snapshot.productScenarios }
-    setCostSets(snapshot.costSets ?? {})
-    setPricingProductId(snapshot.pricingProductId)
-    setPrice(snapshot.pricing.price)
-    setLandedCost(snapshot.pricing.landedCost)
-    setPlatformRate(snapshot.pricing.platformRate)
-    setAdRate(snapshot.pricing.adRate)
-    setPricingCurrency(snapshot.pricing.currency)
-    setFixedLaunchCost(snapshot.pricing.fixedLaunchCost)
-    setImportError(null)
-    setActiveStep('data')
-  }
+  // 分析运行（本地舞台进度 + 百炼分批 + 取消/版本守卫）已收敛到 useAnalysisRunner。
+  const runner = useAnalysisRunner({
+    fixtureReport, scopedDataset, deduplicatedCount, canAnalyze, onlineScopeSupported, workspace,
+    proxyProvider, aiConfigured, onlineEnabled, setAiStatus,
+    onRecord: recordAnalysis,
+    onOpportunity: () => setActiveStep('opportunity'),
+    onResetRun: () => setHistoricalRun(null),
+    onClearSelection: () => setSelection(null),
+  })
+  const {
+    report, analysisStage, setAnalysisStage, analysisError,
+    batchProgress, setBatchProgress, analysisVersion, analysisController, clearStageTimers,
+    startLocalAnalysisProgress, runAiAnalysis,
+  } = runner
+
+  // 报告换代或 AI 状态变化时收回在线许可：绝不在用户未重新同意的情况下发送数据。
+  useEffect(() => {
+    setOnlineEnabled(false)
+  }, [fixtureReport, aiConfigured])
+
 
   useEffect(() => {
     let active = true
@@ -365,13 +303,6 @@ export function App() {
     return () => { active = false }
   }, [])
 
-  function currentSnapshot(): WorkspaceSnapshot | null {
-    if (!workspace || !pricingProduct) return null
-    return { ...workspace, updatedAt: new Date().toISOString(), dataset, deduplicatedCount, marketScope,
-      pricing: pricingScenario.assumptions,
-      pricingProductId: pricingProduct.productId,
-      productScenarios: { ...scenarioHistory.current, [productScenarioKey(pricingProduct)]: pricingScenario.assumptions }, ...(Object.keys(costSets).length ? { costSets } : {}) }
-  }
 
   useEffect(() => {
     if (!workspace || !storageReady) return
@@ -392,12 +323,6 @@ export function App() {
     return () => window.clearTimeout(timer)
   }, [workspace, storageReady, dataset, deduplicatedCount, marketScope, pricingScenario, costSets])
 
-  function importDataset(result: DatasetImportResult) {
-    const product = result.dataset.products[0]
-    applyWorkspace({ version: 2, id: crypto.randomUUID(), name: result.name, updatedAt: new Date().toISOString(),
-      dataset: result.dataset, deduplicatedCount: result.deduplicatedCount, productMapping: result.productMapping, reviewMapping: result.reviewMapping,
-      marketScope: 'ALL', pricing: initialProductPricing(product), scenarios: {}, pricingProductId: product.productId, productScenarios: {} })
-  }
 
   async function exportWorkspace() {
     if (complianceGateRef.current.blocked || complianceBusy.current) { setStorageStatus('完整备份未导出：合规复核读取/保存未完成或存在未保存记录，请重试或单独下载备份。'); return }
@@ -440,52 +365,14 @@ export function App() {
       await restore
       if (revision !== saveRevision.current) return
       applyWorkspace(snapshot)
+      // 恢复备份等于换了一份工作区输入：回到数据准备页重新核对，
+      // 否则用户会停留在旧报告页，看到的仍是恢复前的分析结论。
+      setActiveStep('data')
     } catch (caught) {
       if (revision !== saveRevision.current) return
       setImportError({ summary: '备份恢复未生效，原工作区保持不变', detail: caught instanceof Error ? caught.message : '备份格式错误' })
     }
   }
-
-  const clearStageTimers = useCallback(() => {
-    stageTimers.current.forEach(window.clearTimeout)
-    stageTimers.current = []
-  }, [])
-
-  useEffect(() => () => { clearStageTimers(); analysisController.current?.abort() }, [clearStageTimers])
-
-  useEffect(() => {
-    analysisVersion.current += 1
-    analysisController.current?.abort()
-    setBatchProgress(null)
-    clearStageTimers()
-    setAnalysisStage(null)
-    setReport(fixtureReport)
-    setAiStatus(aiConfigured ? 'ready' : 'offline')
-    setAnalysisError('')
-    setSelection(null)
-    setOnlineEnabled(false)
-  }, [fixtureReport, aiConfigured, clearStageTimers])
-
-  useEffect(() => {
-    if (!conceptImagesRestored.current) {
-      conceptImagesRestored.current = true
-      setConceptImages(readStoredConceptImages(apiBase))
-      return
-    }
-    setConceptImages({})
-    sessionStorage.removeItem(conceptImageStorageKey)
-  }, [fixtureReport, apiBase])
-
-  useEffect(() => {
-    let active = true
-    void proxyProvider.isConfigured().then((configured) => {
-      if (!active) return
-      setAiConfigured(configured)
-      setProviderOrigin(proxyProvider.providerOrigin ?? '提供商地址未知')
-      setAiStatus(configured ? 'ready' : 'offline')
-    })
-    return () => { active = false }
-  }, [proxyProvider])
 
   function handleSelectCategory(cat: CategoryPreset) {
     if (!storageReady) return
@@ -514,57 +401,9 @@ export function App() {
     setMarketScope(cat.id === 'usb-c-chargers' ? 'BOTH' : 'ALL')
   }
 
-  async function handleCsvFile(file?: File) {
-    if (!file || !storageReady) return
-    const version = analysisVersion.current
-    try {
-      const parsed = parseReviewCsvDetailed(await file.text(), new Set(dataset.products.map((product) => product.productId)))
-      if (version !== analysisVersion.current) return
-      setDataset({ ...dataset, reviews: parsed.reviews, provenance: { products: dataset.provenance?.products ?? 'unknown', reviews: 'user-provided', policies: dataset.provenance?.policies ?? 'unknown' } })
-      setDeduplicatedCount(parsed.deduplicatedCount)
-      setSourceLabel(`本地 CSV · ${file.name}`)
-      setImportError(null)
-    } catch (caught) {
-      if (version !== analysisVersion.current) return
-      const message = caught instanceof Error ? caught.message : 'CSV 解析失败'
-      setImportError({
-        summary: caught instanceof CsvValidationError ? `第 ${caught.row} 行的 ${caught.field} 未通过校验` : '文件未通过数据门禁',
-        detail: message,
-      })
-    }
-  }
 
-  function resetDemo() {
-    handleSelectCategory(CATEGORY_PRESETS[0])
-  }
 
-  function selectPricingProduct(product: ProductRow) {
-    if (pricingProduct) scenarioHistory.current[productScenarioKey(pricingProduct)] = pricingScenario.assumptions
-    const draft = pricingForProduct(product, scenarioHistory.current)
-    setPricingProductId(product.productId)
-    setPricingCurrency(draft.currency)
-    setPrice(draft.price)
-    setLandedCost(draft.landedCost)
-    setFixedLaunchCost(draft.fixedLaunchCost)
-    setPlatformRate(draft.platformRate)
-    setAdRate(draft.adRate)
-  }
 
-  function selectPricingCurrency(currency: 'USD' | 'EUR' | 'JPY' | 'GBP', source = dataset, scope = marketScope) {
-    if (workspace) return
-    setPricingCurrency(currency)
-    if (currency === 'USD') {
-      setPrice(selectedCategory.defaultPrice)
-      setLandedCost(selectedCategory.defaultLandedCost)
-      setFixedLaunchCost(2500)
-      return
-    }
-    setFixedLaunchCost(null)
-    const seed = pricingSeed(scopeDataset(source, scope).products, currency)
-    if (!seed) return
-    setPrice(seed.price)
-    setLandedCost(seed.landedCost)
-  }
 
   function handleMarketScope(scope: MarketScope) {
     if (!storageReady) return
@@ -585,129 +424,21 @@ export function App() {
     const concept = report.visualConcepts?.find((item) => item.id === conceptId)
     if (!concept || workspace || !aiConfigured || !onlineEnabled || concept.citableReviewIds.length === 0) return
     const version = analysisVersion.current
-    setConceptImages((current) => ({ ...current, [conceptId]: { status: 'running' } }))
+    setConceptImages((current: Record<string, ConceptImageState>) => ({ ...current, [conceptId]: { status: 'running' } }))
     try {
       const result = await proxyProvider.generateConceptImage({ prompt: concept.imagePrompt, reviewIds: concept.citableReviewIds })
       if (analysisVersion.current !== version) return
-      setConceptImages((current) => {
+      setConceptImages((current: Record<string, ConceptImageState>) => {
         const next = { ...current, [conceptId]: { status: 'ready' as const, url: result.imageUrl, imageId: result.imageId } }
         storeConceptImages(next)
         return next
       })
     } catch {
       if (analysisVersion.current !== version) return
-      setConceptImages((current) => ({ ...current, [conceptId]: { status: 'error', message: '参考图生成失败，文字概念仍可使用。' } }))
+      setConceptImages((current: Record<string, ConceptImageState>) => ({ ...current, [conceptId]: { status: 'error', message: '参考图生成失败，文字概念仍可使用。' } }))
     }
   }
 
-  function forgetConceptImage(conceptId: string) {
-    setConceptImages((current) => {
-      const next = { ...current }
-      delete next[conceptId]
-      storeConceptImages(next)
-      return next
-    })
-  }
-
-  /** 本地确定性分析的舞台式进度：纯视觉演示，播完即进入 02 页。 */
-  function startLocalAnalysisProgress() {
-    if (!canAnalyze) return
-    const requestVersion = ++analysisVersion.current
-    analysisController.current?.abort()
-    setBatchProgress(null)
-    const localReport = buildInsightReport(scopedDataset, undefined, { deduplicatedCount })
-    setHistoricalRun(null)
-    clearStageTimers()
-    analysisStages.forEach((stage, index) => {
-      stageTimers.current.push(window.setTimeout(() => setAnalysisStage(stage.id), index * 150))
-    })
-    stageTimers.current.push(window.setTimeout(() => {
-      if (analysisVersion.current !== requestVersion) return
-      setAnalysisStage(null)
-      setReport(localReport)
-      recordAnalysis(localReport, 'local')
-      setActiveStep('opportunity')
-    }, analysisStages.length * 150 + 120))
-  }
-
-  /**
-   * 真实百炼请求的进度：阶段轮播只为提示流程位置，
-   * 不做完成判定——完成/失败由真实请求的生命周期驱动（见 runAiAnalysis）。
-   */
-  function startAiProgress() {
-    clearStageTimers()
-    analysisStages.forEach((stage, index) => {
-      stageTimers.current.push(window.setTimeout(() => setAnalysisStage(stage.id), index * 4000))
-    })
-  }
-
-  async function runAiAnalysis() {
-    if (!onlineEnabled || !aiConfigured || !canAnalyze || !onlineScopeSupported) return
-    const requestVersion = analysisVersion.current + 1
-    analysisVersion.current = requestVersion
-    analysisController.current?.abort()
-    const controller = new AbortController()
-    analysisController.current = controller
-    setBatchProgress(null)
-    setHistoricalRun(null)
-    setAiStatus('running')
-    setAnalysisError('')
-    if (!workspace) startAiProgress()
-    try {
-      if (workspace) {
-        await proxyProvider.isConfigured()
-        if (analysisVersion.current !== requestVersion) return
-        const cacheIdentity = proxyProvider.model && proxyProvider.promptVersion && proxyProvider.providerOrigin ? { model: proxyProvider.model, promptVersion: proxyProvider.promptVersion, providerOrigin: proxyProvider.providerOrigin } : undefined
-        const result = await analyzeBatches(scopedDataset, proxyProvider, { signal: controller.signal, cache: batchCache, cacheIdentity, onProgress: (progress) => { if (analysisVersion.current === requestVersion) setBatchProgress(progress) } })
-        if (analysisVersion.current !== requestVersion) return
-        clearStageTimers()
-        setAnalysisStage(null)
-        if (result.analysis) {
-          const completed = completedBatchDataset(scopedDataset, result.run)
-          const enhanced = { ...buildInsightReportFromAnalysis(completed, result.analysis, 'bailian', undefined, { deduplicatedCount }), batchRun: result.run }
-          setReport(enhanced)
-          recordAnalysis(enhanced, 'online')
-          setAiStatus('ready')
-          setAnalysisError(result.run.status !== 'completed' ? '在线运行未完整完成：仅展示成功批次，未完成范围保留在批次明细；没有混入本地规则。' : '')
-          setActiveStep('opportunity')
-        } else if (result.run.status === 'cancelled') {
-          setAiStatus('ready')
-          setAnalysisError('已取消：没有成功批次，原报告未改写；已发送的数据无法撤回。')
-        } else {
-          const fallback = { ...buildInsightReport(scopedDataset, undefined, { deduplicatedCount }), batchRun: result.run }
-          setReport(fallback)
-          recordAnalysis(fallback, 'offline-fallback')
-          setAiStatus('fallback')
-          setAnalysisError(result.run.batches.some((batch) => batch.error === 'evidence-contract') ? '模型引用未通过原文锚点校验，已回退本地规则；无效在线结论未保存。' : '全部在线批次失败，当前为明确标识的全范围本地回退；批次失败范围保留在报告。')
-        }
-        return
-      }
-      const analysis = await proxyProvider.analyze(scopedDataset, { protocolVersion: 1, signal: controller.signal })
-      if (analysisVersion.current !== requestVersion) return
-      clearStageTimers()
-      setAnalysisStage(null)
-      const enhancedReport = buildInsightReportFromAnalysis(scopedDataset, analysis, proxyProvider.mode, undefined, { deduplicatedCount })
-      setReport(enhancedReport)
-      recordAnalysis(enhancedReport, 'online')
-      setAiStatus('ready')
-      setActiveStep('opportunity')
-    } catch (caught) {
-      if (analysisVersion.current !== requestVersion) return
-      clearStageTimers()
-      setAnalysisStage(null)
-      if (caught instanceof BatchPlanError || controller.signal.aborted) {
-        setAiStatus('ready')
-        setAnalysisError(caught instanceof BatchPlanError ? caught.message : '已取消在线请求，原报告未改写。')
-        return
-      }
-      const fallbackReport = buildInsightReport(scopedDataset, undefined, { deduplicatedCount })
-      setReport(fallbackReport)
-      recordAnalysis(fallbackReport, 'offline-fallback')
-      setAiStatus('fallback')
-      const message = caught instanceof Error ? caught.message : ''
-      setAnalysisError(caught instanceof EvidenceContractError ? '模型引用未通过原文锚点校验，已回退本地规则；无效在线结论未保存。' : /timeout|超时/i.test(message) ? '百炼请求超时，已安全回退到本地确定性分析。' : '百炼服务暂不可用，已安全回退到本地确定性分析。')
-    } finally { if (analysisController.current === controller) analysisController.current = null }
-  }
 
   async function exportReport() {
     if (historicalRun && (complianceGateRef.current.blocked || complianceBusy.current)) { setComplianceStatus('报告未导出：合规复核尚未读取/保存完成或存在未保存记录'); return }
@@ -888,7 +619,7 @@ export function App() {
               clearStageTimers()
               setAnalysisStage(null)
               setAiStatus(aiConfigured ? 'ready' : 'offline')
-              setConceptImages((current) => Object.fromEntries(Object.entries(current).filter(([, image]) => image.status !== 'running')))
+              setConceptImages((current: Record<string, ConceptImageState>) => Object.fromEntries(Object.entries(current).filter(([, image]) => image.status !== 'running')))
             }
           }} />
           同意本次在线处理（分析或参考图生成）
@@ -941,7 +672,14 @@ export function App() {
       )}
       {imageIncomplete && <p role="alert" className="analysis-notice">概念图片操作未完成或尚未保存；完整导出已阻止，请在历史图片工具中取消、重试保存或下载单张备份。</p>}
       {batchProgress && <div className="no-print"><BatchRunNotice run={batchProgress} offline={aiStatus === 'fallback'} /></div>}
-
+      {/* 导入/备份恢复失败必须全局可见：导出与恢复按钮在报告页也有，
+          只把提示挂在数据准备页会让用户在其它页恢复失败后看不到原因。 */}
+      {importError && activeStep !== 'data' && (
+        <div role="alert" className="analysis-notice no-print">
+          <strong>{importError.summary}</strong>
+          {importError.detail && <span>：{importError.detail}</span>}
+        </div>
+      )}
       {activeStep === 'data' && (
         <DataPreparation
           quality={report.dataQuality}
@@ -1017,21 +755,47 @@ export function App() {
           analysisRun={historicalRun ?? undefined}
           humanReview={reviewSummary}
           validationTasks={taskSummary}
-          tools={<>
-      {workspace && <>
-        <AnalysisHistory entries={history} status={historyStatus} selectedId={historicalRun?.id} onOpen={(run) => { setHistoricalRun(validateAnalysisRun(run)); setSelection(null) }} onRetry={(run) => void persistRun(run)} onBackup={downloadRun} onCurrent={() => setHistoricalRun(null)} />
-        <details className="advanced-section no-print"><summary>比较两个历史版本（高级）</summary><AnalysisComparisonPanel key={`comparison-${workspace.id}`} entries={history} disabled={!historyLoaded} /></details>
-        {historicalRun && <div className="analysis-notice" role="status">正在查看历史快照：{historicalRun.report.generatedAt}。原文、成本和版本来自当时输入，不覆盖当前草稿。存档指纹 {historicalRun.archiveDigest.slice(0, 16)}</div>}
-        {historicalRun && complianceSummary && history.some(entry => entry.run.id === historicalRun.id && entry.status === 'saved') && <details className="advanced-section no-print" open key={`compliance-${historicalRun.id}`}><summary>合规复核 · 人工适用性记录</summary><ComplianceReviewPanel run={historicalRun} summary={complianceSummary} disabled={complianceSaving || !complianceLoaded} failed={!!failedComplianceReview} status={complianceStatus} onSave={record => { if (!failedComplianceReview) void persistCompliance(record) }} onRetry={() => { if (failedComplianceReview) void persistCompliance(failedComplianceReview) }} onBackup={backupFailedCompliance} /></details>}
-        {historicalRun && reviewSummary && <details className="advanced-section no-print"><summary>评论语义人工复核（高级）</summary><ReviewPanel key={historicalRun.id} run={historicalRun} summary={reviewSummary} disabled={reviewSaving || !historyLoaded || !history.some((entry) => entry.run.id === historicalRun.id && entry.status === 'saved')} status={reviewStatus} failed={!!failedReview} onSave={saveReview} onRetry={() => { if (failedReview) void persistReview(failedReview) }} onBackup={backupFailedReview} /></details>}
-        {historicalRun && taskSummary && <details className="advanced-section no-print"><summary>验证任务（高级）</summary><ValidationTaskPanel key={`tasks-${historicalRun.id}`} run={historicalRun} summary={taskSummary} files={taskFiles} busy={taskSaving || !historyLoaded || !history.some(entry => entry.run.id === historicalRun.id && entry.status === 'saved')} failed={!!failedTask} status={taskStatus} onSave={(task, files) => { if (workspaceIdentity.current === task.workspaceId && !failedTask) void persistTask(task, files) }} onRetry={() => { if (failedTask) void persistTask(failedTask.record, failedTask.files) }} onBackup={backupFailedTask} /></details>}
-        {historicalRun && <details className="advanced-section no-print"><summary>已保存概念图（实验性）</summary><Suspense fallback={<p role="status">正在加载本机图片工具</p>}><SavedConceptImages key={historicalRun.id} run={historicalRun} provider={proxyProvider} enabled={aiConfigured && onlineEnabled && aiStatus !== 'running' && history.some(entry => entry.run.id === historicalRun.id && entry.status === 'saved')} destination={providerOrigin} onIncompleteChange={setImageIncomplete} /></Suspense></details>}
-        {!historicalRun && <p className="analysis-notice">分析形成结果后自动存档一次。点击已保存记录的“查看历史报告”开始复核；当前预测报告不套用其他运行的人工决定。</p>}
-        {!!workspace && (!complianceLoaded || complianceSaving || !!failedComplianceReview) && <p role="alert" className="analysis-notice">{complianceStatus}；合规未就绪时不导出完整历史报告。</p>}
-        {(reviewSaving || failedReview) && <p role="alert" className="analysis-notice">{reviewStatus}</p>}
-        {(taskSaving || failedTask) && <p role="alert" className="analysis-notice">{taskStatus}</p>}
-      </>}
-          </>}
+          tools={<ReportArchiveTools
+            workspaceId={workspace?.id}
+            history={history}
+            historyStatus={historyStatus}
+            historyLoaded={historyLoaded}
+            historicalRun={historicalRun}
+            complianceSummary={complianceSummary}
+            complianceSaving={complianceSaving}
+            complianceLoaded={complianceLoaded}
+            failedComplianceReview={failedComplianceReview}
+            complianceStatus={complianceStatus}
+            reviewSummary={reviewSummary}
+            reviewSaving={reviewSaving}
+            reviewStatus={reviewStatus}
+            failedReview={failedReview}
+            taskSummary={taskSummary}
+            taskFiles={taskFiles}
+            taskSaving={taskSaving}
+            taskStatus={taskStatus}
+            failedTask={failedTask}
+            workspaceIdentityCurrent={workspaceIdentity.current}
+            proxyProvider={proxyProvider}
+            aiConfigured={aiConfigured}
+            onlineEnabled={onlineEnabled}
+            aiStatus={aiStatus}
+            providerOrigin={providerOrigin}
+            onOpenRun={(run) => { setHistoricalRun(validateAnalysisRun(run)); setSelection(null) }}
+            onRetryRun={(run) => void persistRun(run)}
+            onBackupRun={downloadRun}
+            onCurrent={() => setHistoricalRun(null)}
+            onSaveCompliance={(record) => { if (!failedComplianceReview) void persistCompliance(record) }}
+            onRetryCompliance={(record) => { if (failedComplianceReview) void persistCompliance(record) }}
+            onBackupCompliance={backupFailedCompliance}
+            onSaveReview={saveReview}
+            onRetryReview={(record) => { if (failedReview) void persistReview(record) }}
+            onBackupReview={backupFailedReview}
+            onSaveTask={(task, files) => { if (workspaceIdentity.current === task.workspaceId && !failedTask) void persistTask(task, files) }}
+            onRetryTask={(record, files) => { if (failedTask) void persistTask(record, files) }}
+            onBackupTask={backupFailedTask}
+            onImageIncompleteChange={setImageIncomplete}
+          />}
           complianceReview={complianceSummary}
           reviewIncomplete={imageIncomplete || (!!historicalRun && (!historyLoaded || reviewSaving || !!failedReview || taskSaving || !!failedTask || complianceGate.blocked))}
         />
@@ -1039,8 +803,71 @@ export function App() {
 
 
 
-      {activeStep === 'opportunity' && pricingProduct && <details className="advanced-section"><summary>高级成本模型 · 三情景与敏感性 <small>{pricingProduct.productId} · {costSet ? '基线 / 改良 / 压力草稿已配置，缺项仍未知' : '尚未配置'} · 敏感性{costSet?.sensitivity ? '已启用' : '未启用'}</small></summary><CostScenarioPanel key={productScenarioKey(pricingProduct)} value={costSet ?? initialCostSet({ productId: pricingProduct.productId, market: pricingProduct.market, currency: pricingProduct.currency })} onChange={value => setCostSets(previous => ({ ...previous, [productScenarioKey(pricingProduct)]: value }))} /></details>}
+      {activeStep === 'opportunity' && pricingProduct && (
+        <details className="advanced-section" open={tariffOpen} onToggle={(event) => setTariffOpen((event.target as HTMLDetailsElement).open)}>
+          <summary>关税与进口税估算 <small>所有费率默认未知 · 仅作参考附注，不写入成本字段{tariffFreshnessNote ? ` · ${tariffFreshnessNote}` : ''}</small></summary>
+          <TariffFormPanel
+            key={`tariff-${pricingProduct.productId}-${pricingProduct.market}`}
+            value={tariffDraft}
+            onChange={setTariffDraft}
+            onSave={handleSaveTariffDraft}
+            savedAt={tariffSavedAt}
+            confirmation={tariffConfirmation}
+            onConfirm={handleConfirmTariffDraft}
+            saveError={tariffSaveError}
+          />
+        </details>
+      )}
 
+      {activeStep === 'opportunity' && (
+        <details className="advanced-section">
+          <summary>审批演练 <small>人在环上 · 本地演练不下单 · 幂等与审计链可见</small></summary>
+          <Suspense fallback={<p>审批面板加载中…</p>}>
+            <ApprovalPanel
+              evaluation={restockEvaluation}
+              explainPort={aiConfigured ? explainPort : undefined}
+              /*
+               * 策略必须传下去。
+               *
+               * ApprovalPanel 靠它生成提议里的 guard —— 服务端执行前的
+               * 确定性红线校验依据。不传的话界面照样能演练，
+               * 但生成的提议到了服务端会被一律拒绝：没有红线就没有执行。
+               */
+              policy={restockPolicy}
+              /* 演练场景还没接真实店铺，用本地占位键，执行侧不会认。 */
+              platform="ebay"
+              shopKey={restockSnapshot.productId || 'local-shop'}
+            />
+          </Suspense>
+        </details>
+      )}
+      {activeStep === 'opportunity' && pricingProduct && (
+        <details className="advanced-section">
+          <summary>高级成本模型 · 三情景与敏感性 <small>{pricingProduct.productId} · {costSet ? '基线 / 改良 / 压力草稿已配置，缺项仍未知' : '尚未配置'} · 敏感性{costSet?.sensitivity ? '已启用' : '未启用'}</small></summary>
+          <CostScenarioPanel
+            key={productScenarioKey(pricingProduct)}
+            value={costSet ?? initialCostSet({ productId: pricingProduct.productId, market: pricingProduct.market, currency: pricingProduct.currency })}
+            onChange={(value) => setCostSets((previous) => ({ ...previous, [productScenarioKey(pricingProduct)]: value }))}
+          />
+        </details>
+      )}
+
+      {activeStep === 'opportunity' && (
+        <details className="advanced-section" open={restockOpen} onToggle={(event) => setRestockOpen((event.target as HTMLDetailsElement).open)}>
+          <summary>补货评估 <small>确定性公式 · 熔断优先于建议 · 结果不是采购指令</small></summary>
+          <RestockPanel
+            evaluation={restockEvaluation}
+            evaluating={restockBusy}
+            error={restockError}
+            snapshot={restockSnapshot}
+            onSnapshot={setRestockSnapshot}
+            policy={restockPolicy}
+            onPolicy={setRestockPolicy}
+            onEvaluate={() => void handleEvaluateRestock()}
+            tariffInput={draftReadyToEvaluate(draftFromInput(restockSnapshot.productId || 'unknown', tariffDraft.market, tariffDraft)) ? tariffDraft : null}
+          />
+        </details>
+      )}
 
 
       <EvidenceDrawer selection={selection} onClose={() => setSelection(null)} />

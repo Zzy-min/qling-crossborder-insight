@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { createApiServer } from './app.mjs'
+import { ANCHORED_PROMPT_VERSION, createApiServer } from './app.mjs'
 
 // A well-formed upstream envelope: choices[0].message.content is a JSON string
 // that itself parses to { themes: [], complianceRisks: [] }. The server
@@ -23,7 +23,39 @@ test('health does not reveal the API key', async () => {
   const base = await start({ apiKey: 'secret-value' })
   const body = await (await fetch(`${base}/health`)).text()
   assert.equal(body.includes('secret-value'), false)
-  assert.deepEqual(JSON.parse(body), { ok: true, providerConfigured: true, providerEndpoint: 'https://token-plan.cn-beijing.maas.aliyuncs.com', model: 'qwen3.7-plus', promptVersion: 'qling-proxy-analysis/4' })
+  assert.deepEqual(JSON.parse(body), {
+    ok: true,
+    providerConfigured: true,
+    providerEndpoint: 'https://token-plan.cn-beijing.maas.aliyuncs.com',
+    model: 'qwen3.7-plus',
+    promptVersion: ANCHORED_PROMPT_VERSION,
+    // 鉴权状态必须能在探活里看见：开着却没人知道，比没开更危险。
+    authRequired: false,
+    tokenVersion: 'qling-scope/1',
+    // 额度按哪个时区重置：配错会让「每天」的边界对不上，而用户只看到一直超额。
+    quotaUtcOffsetMinutes: 0,
+    // 只给数量，不给桶的内容（桶键是 `租户@日期`，等于客户名单）。
+    quotaBuckets: 0,
+  })
+})
+
+test('health 明确报告鉴权是否开启', async () => {
+  // start() 返回的是 URL 字符串，但每个实例都真的在监听端口。
+  // 这条用例起了两个服务器，所以必须两个都关——否则进程退不出去，
+  // 表现为"所有子测试都 ok，但文件级用例超时"。
+  // afterEach 只关 start() 最后设置的那个 server。
+  // 这条用例起两个实例，第一个必须自己关——否则进程退不出去，
+  // 表现为"所有子测试 ok 但文件级用例超时"。
+  const first = createApiServer({ apiKey: 'secret-value' })
+  await new Promise((resolve) => first.listen(0, '127.0.0.1', resolve))
+  const off = 'http://127.0.0.1:' + first.address().port
+  try {
+    const on = await start({ apiKey: 'secret-value', tokenSecret: 'a-secret-at-least-16-chars' })
+    assert.equal((await (await fetch(off + '/health')).json()).authRequired, false)
+    assert.equal((await (await fetch(on + '/health')).json()).authRequired, true)
+  } finally {
+    first.close()
+  }
 })
 
 test('health reveals only the provider origin, never URL credentials or query secrets', async () => {

@@ -179,3 +179,45 @@ describe('App AI state machine', () => {
     expect(headerMarket()).not.toHaveTextContent('欧盟')
   })
 })
+describe('税费估算面板挂载条件', () => {
+  it('演示数据下不出现（与高级成本模型同一挂载条件，均需真实定价商品）', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mockFetch(() => bailianEnvelope(validAnalysis))
+    try {
+      render(<App />)
+      await waitFor(() => expect(screen.getByText('百炼可用')).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('button', { name: /开始分析/ }))
+      await waitFor(() => expect(screen.getByRole('button', { name: /市场机会/ })).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('button', { name: /市场机会/ }))
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      // 演示数据没有真实定价商品，因此税费面板与成本面板都不应出现。
+      expect(screen.queryByText(/关税与进口税估算/)).toBeNull()
+      expect(screen.queryByText(/高级成本模型/)).toBeNull()
+    } finally {
+      if (originalFetch !== undefined) globalThis.fetch = originalFetch
+      else delete (globalThis as Record<string, unknown>).fetch
+    }
+  })
+})
+
+describe('报告页按需加载', () => {
+  it('未进入报告步骤时不渲染报告，进入后能正常出现', async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mockFetch(() => bailianEnvelope(validAnalysis))
+    try {
+      render(<App />)
+      await waitFor(() => expect(screen.getByText('百炼可用')).toBeInTheDocument())
+      // 首屏数据准备步骤不应包含报告内容
+      expect(screen.queryByText(/导出报告/)).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: /开始分析/ }))
+      await waitFor(() => expect(screen.getByRole('button', { name: /决策报告/ })).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('button', { name: /决策报告/ }))
+      // 动态导入完成后报告页应出现（Suspense 会先给占位）
+      await waitFor(() => expect(screen.queryByText('报告渲染中…')).toBeNull(), { timeout: 5000 })
+      expect(screen.getByRole('button', { name: /决策报告/ })).toBeInTheDocument()
+    } finally {
+      if (originalFetch !== undefined) globalThis.fetch = originalFetch
+      else delete (globalThis as Record<string, unknown>).fetch
+    }
+  })
+})

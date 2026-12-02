@@ -15,7 +15,11 @@ const count = z.number().int().nonnegative()
 const number = z.number().finite()
 const market = z.enum(['US', 'EU', 'JP', 'UK'])
 const currency = z.enum(['USD', 'EUR', 'JPY', 'GBP'])
-const provenance = z.object({ products: z.literal('user-provided'), reviews: z.literal('user-provided'), policies: z.literal('unknown') }).strict()
+const sourceKind = z.enum(['demo', 'user-provided', 'official', 'builtin-official', 'unknown'])
+// 存档必须能容纳导入时自动挂载的内置政策（provenance 记为 official）。
+// 收紧点：policies 仍逐字段严格校验，不接受任意对象。
+const provenance = z.object({ products: sourceKind, reviews: sourceKind, policies: sourceKind }).strict()
+const policyRowSchema = z.object({ policyId: id, market, authority: text, topic: text, effectiveAt: z.string().date(), summary: text, sourceUrl: z.string().max(2048) }).strict()
 const evidence = z.object({ recordId: id, evidenceType: z.enum(['product', 'review', 'policy']), sourceUrl: z.string().max(2048).nullable(), capturedAt: z.string().date(), excerpt: text, quoteAnchor: quoteAnchorSchema.optional() }).strict()
 const sampleStats = z.object({ version: z.literal('qling-sample-statistics/1'), productId: id, market, basis: z.literal('unreviewed-predictions'),
   sampleCount: count, mentionCount: count, negativeCount: count, mixedCount: count, mentionRate: number.min(0).max(1), negativeRate: number.min(0).max(1),
@@ -45,7 +49,7 @@ const assumptions = z.object({ currency, price: number, landedCost: number.nulla
 const pricing = z.object({ assumptions, target: z.object({ productId: id, market, currency }).strict(), status: z.enum(['ready', 'missing-costs', 'missing-launch-cost', 'invalid']),
   result: z.object({ price: number, landedCost: number, platformRate: number, adRate: number, fixedLaunchCost: number, variableFees: number, contributionPerUnit: number, contributionMarginRate: number, breakEvenUnits: number }).strict().nullable() }).strict()
 const inputSchema = z.object({ category: text, sourceLabel: text, marketScope: z.enum(['US', 'EU', 'JP', 'UK', 'ALL', 'BOTH']),
-    dataset: z.object({ products: z.array(productImportSchema).min(1).max(importLimits.products), reviews: z.array(reviewImportSchema).min(1).max(importLimits.reviews), policies: z.array(z.never()), provenance }).strict(), pricingScenario: pricing, costSet: costSetSchema.optional() }).strict()
+    dataset: z.object({ products: z.array(productImportSchema).min(1).max(importLimits.products), reviews: z.array(reviewImportSchema).min(1).max(importLimits.reviews), policies: z.array(policyRowSchema).max(200), provenance }).strict(), pricingScenario: pricing, costSet: costSetSchema.optional() }).strict()
 const digest = z.string().regex(/^[a-f0-9]{64}$/)
 const runSchema = z.object({ schemaVersion: z.literal('qling-analysis-run/1'), id, workspaceId: id, createdAt: z.string().datetime(),
   outcome: z.enum(['local', 'online', 'offline-fallback']), report: reportSchema, input: inputSchema,
@@ -68,6 +72,7 @@ export function validateAnalysisRun(value: unknown): AnalysisRun {
   const { dataset, pricingScenario, marketScope } = run.input
   const products = new Map(dataset.products.map((product) => [product.productId, product]))
   const reviews = new Map(dataset.reviews.map((review) => [review.reviewId, review]))
+  const policies = new Map(dataset.policies.map((policy) => [policy.policyId, policy]))
   if (products.size !== dataset.products.length || reviews.size !== dataset.reviews.length || dataset.reviews.some((review) => !products.has(review.productId))) throw new Error('分析输入包含重复或孤立记录')
   if (marketScope !== 'ALL' && marketScope !== 'BOTH' && dataset.products.some((product) => product.market !== marketScope)) throw new Error('分析输入越过市场范围')
   const target = products.get(pricingScenario.target.productId)
@@ -85,8 +90,12 @@ export function validateAnalysisRun(value: unknown): AnalysisRun {
   for (const reference of [...run.report.themes, ...run.report.complianceRisks].flatMap((claim) => claim.evidence)) {
     const review = reviews.get(reference.recordId)
     const product = products.get(reference.recordId)
+    // 政策证据也必须可校验：内置政策导入后，合规风险会引用 policy 记录。
+    // 之前这里对 policy 一律返回 false，导致任何挂载了内置政策的存档都无法保存。
+    const policy = policies.get(reference.recordId)
     const valid = reference.evidenceType === 'review' ? review && reference.excerpt === `${review.title}: ${review.body}` && reference.sourceUrl === review.sourceUrl && reference.capturedAt === review.reviewedAt
-      : reference.evidenceType === 'product' ? product && reference.sourceUrl === product.sourceUrl && reference.capturedAt === product.capturedAt : false
+      : reference.evidenceType === 'product' ? product && reference.sourceUrl === product.sourceUrl && reference.capturedAt === product.capturedAt
+      : reference.evidenceType === 'policy' ? policy && reference.sourceUrl === policy.sourceUrl && reference.capturedAt === policy.effectiveAt : false
     if (!valid || (reference.evidenceType === 'review' && !analyzedIds.has(reference.recordId))) throw new Error('存档引用与原文或作用域不匹配')
     if (reference.quoteAnchor) {
       if (reference.evidenceType !== 'review' || reference.quoteAnchor.reviewId !== reference.recordId) throw new Error('存档锚点记录不匹配')
@@ -104,7 +113,8 @@ export function validateAnalysisRun(value: unknown): AnalysisRun {
     }
   }
   if (run.report.evidenceProtocol === 2 && run.report.themes.some((theme) => theme.evidenceLevel !== 'quote-anchored/2')) throw new Error('新版报告不接受仅 ID 引用')
-  const recordIds = new Set([...products.keys(), ...reviews.keys()])
+  // 行动项可以引用政策记录（例如"对照官方来源核验措辞"），所以政策 ID 必须计入合法范围。
+  const recordIds = new Set([...products.keys(), ...reviews.keys(), ...policies.keys()])
   if (run.report.actions.some((action) => action.evidenceRecordIds.some((recordId) => !recordIds.has(recordId)))) throw new Error('存档行动引用越过数据范围')
   const themes = new Set(run.report.themes.map((theme) => theme.id))
   if (run.report.visualConcepts?.some((concept) => !themes.has(concept.themeId) || concept.citableReviewIds.some((reviewId) => !reviews.has(reviewId)))) throw new Error('存档概念引用越过数据范围')
