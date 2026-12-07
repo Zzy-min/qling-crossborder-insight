@@ -61,6 +61,52 @@ export const ADJUST_MUTATION = `mutation AdjustInventory($input: InventoryAdjust
   }
 }`
 
+export const BULK_INVENTORY_MUTATION = `mutation BulkInventoryRun($query: String!) {
+  bulkOperationRunQuery(query: $query) {
+    bulkOperation { id status }
+    userErrors { field message }
+  }
+}`
+
+export const BULK_STATUS_QUERY = `query CurrentBulkOperation {
+  currentBulkOperation {
+    id
+    status
+    errorCode
+    objectCount
+    url
+  }
+}`
+
+/**
+ * Parse Shopify Bulk Operations JSONL lines into validated `inventorySnapshotSchema` entries.
+ */
+export function parseBulkInventoryJsonl(jsonlText) {
+  if (typeof jsonlText !== 'string' || jsonlText.trim() === '') return []
+  const snapshots = []
+  for (const line of jsonlText.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const node = JSON.parse(trimmed)
+    const sku = typeof node?.sku === 'string' ? node.sku.trim() : ''
+    if (!sku) continue
+    const quantity = Number(node?.inventoryQuantity ?? 0)
+    const price = Number(node?.price ?? 0)
+    snapshots.push(inventorySnapshotSchema.parse({
+      skuId: sku,
+      productId: typeof node?.product?.id === 'string' ? node.product.id.slice(-200) : sku,
+      market: 'US',
+      currency: 'USD',
+      onHandQty: Number.isFinite(quantity) && quantity > 0 ? Math.floor(quantity) : 0,
+      inboundQty: 0,
+      sold7d: 0,
+      sold30d: 0,
+      unitRetailPrice: Number.isFinite(price) && price > 0 ? price : 0,
+    }))
+  }
+  return snapshots
+}
+
 export class ShopifyConnector {
   /**
    * @param {object} options
@@ -195,6 +241,69 @@ export class ShopifyConnector {
       if (after === null) break
     }
     return snapshots
+  }
+
+  /**
+   * 大目录全量库存同步（Bulk Operations API），避免分页打满 100 pts/s 复杂度桶。
+   * 仅拉取 SKU、数量与价格，严禁包含任何 Protected Customer Data (PCD) 字段。
+   */
+  async fetchInventoryBulk(credential, { pollIntervalMs = 2000, maxPolls = 30 } = {}) {
+    const shopKey = credential?.shopKey
+    if (!this.shops.has(shopKey)) throw new ConnectorError('连接器尚未配置该店铺凭据', { reason: 'unknown_shop' })
+
+    const bulkQuery = `{
+      productVariants {
+        edges {
+          node {
+            id
+            sku
+            title
+            price
+            inventoryQuantity
+            product { id title }
+          }
+        }
+      }
+    }`
+    const started = await this.graphql(shopKey, BULK_INVENTORY_MUTATION, { query: bulkQuery }, 50)
+    const userErrors = started?.data?.bulkOperationRunQuery?.userErrors ?? []
+    if (Array.isArray(userErrors) && userErrors.length > 0) {
+      throw new ConnectorError(
+        `Shopify Bulk Operation 启动失败：${userErrors.map((e) => e?.message ?? 'unknown').join('; ')}`,
+        { reason: 'bulk_user_error' },
+      )
+    }
+
+    let resultUrl = null
+    for (let i = 0; i < maxPolls; i++) {
+      const polled = await this.graphql(shopKey, BULK_STATUS_QUERY, {}, 10)
+      const op = polled?.data?.currentBulkOperation
+      if (!op) throw new ConnectorError('Shopify Bulk Operation 状态为空', { reason: 'bulk_missing' })
+      if (op.status === 'COMPLETED') {
+        resultUrl = op.url ?? null
+        break
+      }
+      if (op.status === 'FAILED' || op.status === 'CANCELED' || op.status === 'EXPIRED') {
+        throw new ConnectorError(
+          `Shopify Bulk Operation 失败：${op.status} (${op.errorCode ?? 'unknown'})`,
+          { reason: 'bulk_failed' },
+        )
+      }
+      if (i + 1 < maxPolls) await this.sleep(pollIntervalMs)
+    }
+
+    if (!resultUrl) {
+      throw new ConnectorError('Shopify Bulk Operation 轮询超时或缺少结果地址', { reason: 'bulk_timeout', retryable: true })
+    }
+    const parsedUrl = new URL(resultUrl)
+    if (parsedUrl.protocol !== 'https:') {
+      throw new ConnectorError('Shopify Bulk 结果地址必须为 HTTPS', { reason: 'invalid_bulk_url' })
+    }
+    const jsonlRes = await this.fetcher(resultUrl, { method: 'GET' })
+    if (!jsonlRes.ok) {
+      throw new ConnectorError(`下载 Bulk JSONL 失败：${jsonlRes.status}`, { reason: 'bulk_download_failed', retryable: jsonlRes.status >= 500 })
+    }
+    return parseBulkInventoryJsonl(await jsonlRes.text())
   }
 
   /**

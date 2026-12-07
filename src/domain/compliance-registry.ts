@@ -129,10 +129,46 @@ const UK_UKCA_CE: BuiltinPolicyDefinition = {
   verifiedAt: '2026-12-01',
 }
 
+const EU_PPWR_ERN: BuiltinPolicyDefinition = {
+  policyId: 'eu-ppwr-ern-registration',
+  markets: ['EU'],
+  authority: 'European Commission / Amazon Europe EPR',
+  topic: 'eu-ppwr-ern-mandatory-compliance',
+  effectiveAt: '2026-08-12',
+  summary: '欧盟《包装与包装废弃物法规》（PPWR）相关生产者责任延伸（EPR）与 ERN 注册要求自 2026-08-12 起强制生效。请逐国核对各成员国 ERN 登记与包装标签合规状态，不替代正式法律审核。',
+  sourceUrl: 'https://sellercentral-europe.amazon.com/help/hub/reference/external/G22AA5MS5P7TLNYM',
+  sourceTitle: 'EU PPWR — Packaging and Packaging Waste Regulation ERN Requirements',
+  verifiedAt: '2026-12-07',
+}
+
+const US_CPSC_EFILING: BuiltinPolicyDefinition = {
+  policyId: 'us-cpsc-efiling-certificate',
+  markets: ['US'],
+  authority: 'U.S. Consumer Product Safety Commission',
+  topic: 'cpsc-efiling-certificate-transmission',
+  effectiveAt: '2026-07-08',
+  summary: '美国 CPSC 电子申报（eFiling）要求进口受监管消费品在入境报关时通过 ACE 传输产品合规证书（CPC/GCC）数据要素。请核对具体 HTS 编码是否落入强制 eFiling 范围。',
+  sourceUrl: 'https://nexuscompliance.com/tag/united-states/',
+  sourceTitle: 'US CPSC eFiling & Product Safety Compliance Updates',
+  verifiedAt: '2026-12-07',
+}
+
+const JP_PSE_DOMESTIC_ADMIN: BuiltinPolicyDefinition = {
+  policyId: 'jp-pse-psc-domestic-administrator',
+  markets: ['JP'],
+  authority: 'Ministry of Economy, Trade and Industry (METI)',
+  topic: 'pse-psc-domestic-administrator-requirement',
+  effectiveAt: '2025-12-25',
+  summary: '日本修订电气用品安全法（PSE）及消费生活用制品安全法（PSC）要求海外特定电商卖家指定日本国内管理人（Domestic Administrator）并履行备案与安全责任。请核对电器的 PSE 菱形/圆形标识与国内管理人资质。',
+  sourceUrl: 'https://airtrade.jp/en/japan-product-safety-regulations-en/',
+  sourceTitle: 'Japan Revised PSE / PSC Domestic Administrator Regulations',
+  verifiedAt: '2026-12-07',
+}
+
 export const BUILTIN_POLICIES: readonly BuiltinPolicyDefinition[] = Object.freeze([
-  US_ET86, US_SECTION_301, US_FCC,
-  EU_TEMPORARY_FLAT_FEE, EU_UNION_HANDLING_FEE, EU_RADIO_EQUIPMENT,
-  JP_LVG_JCT,
+  US_ET86, US_SECTION_301, US_FCC, US_CPSC_EFILING,
+  EU_TEMPORARY_FLAT_FEE, EU_UNION_HANDLING_FEE, EU_RADIO_EQUIPMENT, EU_PPWR_ERN,
+  JP_LVG_JCT, JP_PSE_DOMESTIC_ADMIN,
   UK_LVI_REFORM, UK_UKCA_CE,
 ])
 

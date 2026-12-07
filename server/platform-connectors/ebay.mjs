@@ -23,6 +23,13 @@ const DEFAULT_INVENTORY_BASE = 'https://api.ebay.com/sell/inventory/v1'
 const DEFAULT_FULFILLMENT_BASE = 'https://api.ebay.com/sell/fulfillment/v1'
 const DEFAULT_OAUTH_URL = 'https://api.ebay.com/identity/v1/oauth2/token'
 
+export const EBAY_SANDBOX_URLS = Object.freeze({
+  inventoryBase: 'https://api.sandbox.ebay.com/sell/inventory/v1',
+  fulfillmentBase: 'https://api.sandbox.ebay.com/sell/fulfillment/v1',
+  oauthUrl: 'https://api.sandbox.ebay.com/identity/v1/oauth2/token',
+})
+export const EBAY_FULFILLMENT_MAX_LIMIT = 200
+
 /** 令牌提前 60 秒视为过期，避免边界上刚好失效。 */
 const TOKEN_SAFETY_MARGIN_MS = 60_000
 const MAX_RETRIES = 3
@@ -46,9 +53,10 @@ export class EbayConnector {
     this.oauth = options.oauth ?? {}
     this.bucket = options.bucket ?? new TokenBucket({ capacity: 10, refillPerSecond: 5, now: options.now })
     this.now = options.now ?? (() => Date.now())
-    this.inventoryBase = options.inventoryBase ?? DEFAULT_INVENTORY_BASE
-    this.fulfillmentBase = options.fulfillmentBase ?? DEFAULT_FULFILLMENT_BASE
-    this.oauthUrl = options.oauthUrl ?? DEFAULT_OAUTH_URL
+    const useSandbox = options.sandbox === true
+    this.inventoryBase = options.inventoryBase ?? (useSandbox ? EBAY_SANDBOX_URLS.inventoryBase : DEFAULT_INVENTORY_BASE)
+    this.fulfillmentBase = options.fulfillmentBase ?? (useSandbox ? EBAY_SANDBOX_URLS.fulfillmentBase : DEFAULT_FULFILLMENT_BASE)
+    this.oauthUrl = options.oauthUrl ?? (useSandbox ? EBAY_SANDBOX_URLS.oauthUrl : DEFAULT_OAUTH_URL)
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     /**
      * 重试次数可配置。
@@ -125,6 +133,50 @@ export class EbayConnector {
     entry.expiresAtMs = this.now() + body.expires_in * 1000
     if (body.refresh_token) entry.refreshToken = body.refresh_token
     return entry.accessToken
+  }
+
+  /**
+   * OAuth 2.0 Authorization Code 换取令牌并存入连接器缓存。
+   */
+  async exchangeAuthorizationCode({ shopKey, code }) {
+    if (!this.oauth.clientId || !this.oauth.clientSecret) {
+      throw new ConnectorError('缺少 OAuth 客户端凭据', { reason: 'oauth_not_configured' })
+    }
+    if (typeof code !== 'string' || code.trim() === '') {
+      throw new ConnectorError('缺少授权码 code', { reason: 'invalid_auth_code' })
+    }
+    const basic = Buffer.from(`${this.oauth.clientId}:${this.oauth.clientSecret}`).toString('base64')
+    const params = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: code.trim(),
+    })
+    if (this.oauth.redirectUri) params.set('redirect_uri', this.oauth.redirectUri)
+    const response = await this.fetcher(this.oauthUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    })
+    if (!response.ok) {
+      throw new ConnectorError('Authorization Code 换取令牌失败', {
+        reason: 'oauth_exchange_failed',
+        status: response.status,
+        retryable: response.status >= 500,
+      })
+    }
+    const body = await response.json()
+    if (!body?.access_token) {
+      throw new ConnectorError('OAuth 响应缺少 access_token', { reason: 'oauth_exchange_failed' })
+    }
+    const expiresInSec = Number(body.expires_in ?? 7200)
+    return this.setCredential({
+      shopKey,
+      accessToken: body.access_token,
+      refreshToken: body.refresh_token ?? null,
+      expiresAtMs: Number.isFinite(expiresInSec) ? this.now() + expiresInSec * 1000 : null,
+    })
   }
 
   /**
@@ -260,25 +312,33 @@ export class EbayConnector {
 
     const since = new Date(this.now() - windowDays * 24 * 60 * 60 * 1000).toISOString()
     const filter = encodeURIComponent(`creationdate:[${since}..]`)
-    const response = await this.request(
-      credential.shopKey,
-      `${this.fulfillmentBase}/order?filter=${filter}&limit=200`,
-      { method: 'GET' },
-    )
-    const body = await response.json()
-    const orders = Array.isArray(body?.orders) ? body.orders : []
 
     /** @type {Record<string, number>} */
     const velocity = {}
-    for (const order of orders) {
-      // 只算真正成交的订单。cancelStatus 缺失时按未取消处理，但 orderPaymentStatus 必须 paid。
-      if (order?.orderPaymentStatus && order.orderPaymentStatus !== 'PAID') continue
-      if (order?.cancelStatus?.cancelState && order.cancelStatus.cancelState !== 'NONE_REQUESTED') continue
-      for (const line of order?.lineItems ?? []) {
-        const sku = line?.sku
-        const qty = Number(line?.quantity ?? 0)
-        if (typeof sku !== 'string' || sku === '' || !Number.isFinite(qty) || qty <= 0) continue
-        velocity[sku] = (velocity[sku] ?? 0) + Math.floor(qty)
+    let nextUrl = `${this.fulfillmentBase}/order?filter=${filter}&limit=${EBAY_FULFILLMENT_MAX_LIMIT}`
+    let offset = 0
+    for (let page = 0; page < 25 && nextUrl; page++) {
+      const response = await this.request(credential.shopKey, nextUrl, { method: 'GET' })
+      const body = await response.json()
+      const orders = Array.isArray(body?.orders) ? body.orders : []
+      for (const order of orders) {
+        // 只算真正成交的订单。cancelStatus 缺失时按未取消处理，但 orderPaymentStatus 必须 paid。
+        if (order?.orderPaymentStatus && order.orderPaymentStatus !== 'PAID') continue
+        if (order?.cancelStatus?.cancelState && order.cancelStatus.cancelState !== 'NONE_REQUESTED') continue
+        for (const line of order?.lineItems ?? []) {
+          const sku = line?.sku
+          const qty = Number(line?.quantity ?? 0)
+          if (typeof sku !== 'string' || sku === '' || !Number.isFinite(qty) || qty <= 0) continue
+          velocity[sku] = (velocity[sku] ?? 0) + Math.floor(qty)
+        }
+      }
+      if (typeof body?.next === 'string' && body.next.startsWith('https://')) {
+        nextUrl = body.next
+      } else if (orders.length >= EBAY_FULFILLMENT_MAX_LIMIT && Number.isFinite(body?.total) && offset + orders.length < body.total) {
+        offset += orders.length
+        nextUrl = `${this.fulfillmentBase}/order?filter=${filter}&limit=${EBAY_FULFILLMENT_MAX_LIMIT}&offset=${offset}`
+      } else {
+        nextUrl = null
       }
     }
     return velocity
