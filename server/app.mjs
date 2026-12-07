@@ -6,6 +6,7 @@ import { isIP } from 'node:net'
 import { downloadPublicImage } from './download-image.mjs'
 import { TOKEN_VERSION, TokenError, createQuotaTracker, issueToken, readBearer, secretEquals, verifyToken } from './cloud/security/tokens.mjs'
 import { handleInboundRequest } from './im/webhook.mjs'
+import { createLlmRouter } from './llm-router.mjs'
 
 const MAX_BODY_BYTES = 1_000_000
 const MAX_RESPONSE_BYTES = 2_000_000
@@ -278,6 +279,10 @@ export function createApiServer({
    * 永远停在装配前的 undefined。
    */
   executionService,
+  extractModel,
+  reasoningModel,
+  costLedger,
+  llmRouter,
 }) {
   /**
    * 额度桶必须用**同一个时钟**。
@@ -292,6 +297,7 @@ export function createApiServer({
   )
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`
   const imageEndpoint = imageEndpointFromBase(baseUrl)
+  const router = llmRouter ?? createLlmRouter({ apiKey, baseUrl, model, extractModel, reasoningModel, costLedger })
   const imageCache = new Map()
   const imageFiles = new Map()
   let inFlight = 0
@@ -345,14 +351,16 @@ export function createApiServer({
         'circuitBreakerReasons', 'tariffTotalPerUnit']
       const scrubbed = {}
       for (const key of ALLOWED) if (key in payload) scrubbed[key] = payload[key]
-      const extraParams = model.startsWith('qwen') ? { enable_thinking: false } : {}
+      const explainRoute = router.resolveRoute('reasoning')
+      const explainModel = explainRoute.model
+      const extraParams = explainModel.startsWith('qwen') ? { enable_thinking: false } : {}
       const startedAt = Date.now()
-      logger(JSON.stringify({ event: 'explain_call', model }))
-      const upstream = await fetcher(endpoint, {
+      logger(JSON.stringify({ event: 'explain_call', model: explainModel }))
+      const upstream = await fetcher(explainRoute.endpoint, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model,
+          model: explainModel,
           response_format: { type: 'json_object' },
           ...extraParams,
           messages: [
@@ -375,6 +383,14 @@ export function createApiServer({
       let modelOutput
       try { modelOutput = JSON.parse(content) } catch {
         send(response, 502, { error: 'invalid_provider_response', reason: 'content_not_json' }); return
+      }
+      if (parsed?.usage) {
+        await router.recordUsage({
+          taskId: `explain:${scrubbed.skuId ?? 'unknown'}:${startedAt}`,
+          tenantId: response.qlingTenant ?? 'local',
+          model: explainModel,
+          usage: parsed.usage,
+        })
       }
       response.setHeader('X-Qling-Explainer-Version', RESTOCK_EXPLAINER_VERSION)
       send(response, 200, { ok: true, output: modelOutput, explainerVersion: RESTOCK_EXPLAINER_VERSION })
@@ -629,6 +645,27 @@ export function createApiServer({
         await handleExplainRestock(request, response)
         return
       }
+      if (request.method === 'GET' && (request.url === '/api/cost-ledger' || request.url?.startsWith('/api/cost-ledger?'))) {
+        const reqUrl = new URL(request.url, 'http://127.0.0.1')
+        const taskId = reqUrl.searchParams.get('taskId') ?? undefined
+        let tenantId = reqUrl.searchParams.get('tenantId') ?? undefined
+        if (tokenSecret) {
+          const presented = readBearer(request.headers.authorization) ?? request.headers['x-qling-admin']
+          const isAdmin = Boolean(adminSecret && secretEquals(presented, adminSecret))
+          if (!isAdmin) {
+            const bearer = readBearer(request.headers.authorization)
+            if (!bearer) { send(response, 401, { error: 'unauthorized' }); return }
+            try {
+              const claims = verifyToken(bearer, { secret: tokenSecret, now })
+              tenantId = claims.tenantId
+            } catch {
+              send(response, 401, { error: 'unauthorized' }); return
+            }
+          }
+        }
+        send(response, 200, { ok: true, summary: router.getSummary({ tenantId, taskId }) })
+        return
+      }
       if (request.method !== 'POST' || request.url !== '/api/analyze') {
         send(response, 404, { error: 'not_found' })
         return
@@ -674,14 +711,16 @@ export function createApiServer({
           // (48s -> 9s measured on the token-plan endpoint) without quality loss
           // for this structured extraction task. Other vendors may reject the
           // parameter, so it is only sent for qwen models.
-          const extraParams = model.startsWith('qwen') ? { enable_thinking: false } : {}
+          const analyzeRoute = router.resolveRoute('extract')
+          const analyzeModel = analyzeRoute.model
+          const extraParams = analyzeModel.startsWith('qwen') ? { enable_thinking: false } : {}
           const startedAt = Date.now()
-          logger(JSON.stringify({ event: 'upstream_call', model }))
-          const upstream = await fetcher(endpoint, {
+          logger(JSON.stringify({ event: 'upstream_call', model: analyzeModel }))
+          const upstream = await fetcher(analyzeRoute.endpoint, {
             method: 'POST',
             headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              model,
+              model: analyzeModel,
               response_format: { type: 'json_object' },
               ...extraParams,
               messages: [
@@ -730,6 +769,14 @@ export function createApiServer({
               parsed.choices[0].message.content = JSON.stringify(bound)
             }
             catch { send(response, 502, { error: 'invalid_provider_response', reason: 'invalid_evidence_contract' }); return }
+          }
+          if (parsed?.usage) {
+            await router.recordUsage({
+              taskId: `analyze:${categoryProfileId}:${startedAt}`,
+              tenantId: response.qlingTenant ?? 'local',
+              model: analyzeModel,
+              usage: parsed.usage,
+            })
           }
           response.setHeader('X-Qling-Prompt-Version', protocolVersion === 2 ? ANCHORED_PROMPT_VERSION : 'qling-proxy-analysis/1')
         if (protocolVersion === 2) response.setHeader('X-Qling-Category-Profile', categoryProfileId)

@@ -171,3 +171,13 @@ export async function loadCredentialsFromModule(moduleSpecifier, platform) {
   if (Array.isArray(root?.[platform])) return root[platform]
   throw new Error('凭据模块 ' + moduleSpecifier + ' 里找不到平台 ' + platform + ' 的凭据数组')
 }
+
+/** Attach a read-only MCP intelligence bridge alongside platform connectors. */
+export function attachMcpBridge(connectors, mcpBridge) {
+  return {
+    connectors,
+    mcpBridge,
+    platforms: () => Object.keys(connectors),
+    listMcpTools: () => (mcpBridge ? mcpBridge.listTools() : []),
+  }
+}

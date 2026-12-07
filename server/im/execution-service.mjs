@@ -1,6 +1,6 @@
 import { executeApproval } from './approval-exec.mjs'
 import { assertConnectorShape } from '../platform-connectors/contract.mjs'
-import { evaluateRestockGuard } from '../platform-connectors/guard.mjs'
+import { evaluateDoubleActionGuard } from '../action-guard.mjs'
 
 /**
  * 执行编排：把「连接器 + 账本 + 回执存储 + 提议状态」拼在一起。
@@ -28,7 +28,15 @@ export const EXECUTABLE_PLATFORMS = Object.freeze(['ebay', 'shopify'])
  * @param {object} options.store    回执存储（get/set）
  * @param {object} options.proposals 提议存储（get）
  */
-export function createExecutionService({ connectors, ledger, store, proposals }) {
+export function createExecutionService({
+  connectors,
+  ledger,
+  store,
+  proposals,
+  killSwitch,
+  tenantKillSwitches,
+  maxTier,
+}) {
   if (!connectors || typeof connectors !== 'object') {
     throw new Error('缺少连接器注册表（connectors）')
   }
@@ -150,9 +158,32 @@ export function createExecutionService({ connectors, ledger, store, proposals })
         return { status: 'rejected', reason: '提议缺少商品标识（skuId）：无法确认执行目标' }
       }
 
-      const guardResult = evaluateRestockGuard({ approvedQty, guard: record.guard })
+      const guardResult = evaluateDoubleActionGuard({
+        tenantId,
+        toolName: 'inventory_write',
+        approvedQty,
+        guard: record.guard,
+        killSwitch,
+        tenantKillSwitches,
+        maxTier,
+      })
       if (guardResult.verdict === 'blocked') {
-        return { status: 'rejected', reason: guardResult.reasons.join('；') }
+        if (guardResult.stage === 'kill_switch' && typeof ledger?.append === 'function') {
+          await ledger.append({
+            type: 'execution_blocked_by_kill_switch',
+            tenantId,
+            proposalId,
+            platform,
+            shopKey: record.shopKey,
+            skuId: record.skuId,
+            reasons: guardResult.reasons,
+          })
+        }
+        return {
+          status: 'rejected',
+          ...(guardResult.stage === 'kill_switch' ? { stage: 'kill_switch' } : {}),
+          reason: guardResult.reasons.join('；'),
+        }
       }
 
       return executeApproval(
