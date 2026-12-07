@@ -38,7 +38,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@qlingzzy/qling-sdk": "file:../qling/dist-sdk",
+    "@qlingzzy/qling-sdk": "file:./vendor/qlingzzy-qling-sdk-2.0.0.tgz",
     "dexie": "^4.4.6",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
